@@ -143,7 +143,7 @@ class SearchMixin:
                     method = client.search if tag else client.random
                     illusts = await method(
                         *((tag,) if tag else ()), count=count, aspect_ratio=aspect_ratio,
-                        r18=0 if policy.general_only_enabled else 2,
+                        r18=0 if policy.general_only_enabled else 1,
                     )
                     state.next_params, state.exhausted = None, False
                 else:

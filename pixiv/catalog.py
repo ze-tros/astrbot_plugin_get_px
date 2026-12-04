@@ -178,7 +178,7 @@ class CandidateStream:
                         await method(
                             *args,
                             count=20,
-                            r18=0 if self.policy.general_only_enabled else 2,
+                            r18=0 if self.policy.general_only_enabled else 1,
                         )
                     )
                 self.sampled = source == "lolicon"

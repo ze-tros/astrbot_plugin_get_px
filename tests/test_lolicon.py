@@ -200,14 +200,16 @@ class LoliconClientTest(unittest.IsolatedAsyncioTestCase):
             "original", "regular", "small", "thumb", "mini"
         ])
 
-    async def test_r18_mode_accepts_only_strict_or_mixed(self):
+    async def test_r18_mode_accepts_only_valid_values(self):
         client = LoliconClient()
         session = _FakeSession()
         client._session = session
+        await client.random(r18=1)
+        self.assertIn(("r18", "1"), session.calls[0][1]["params"])
         await client.random(r18=2)
-        self.assertIn(("r18", "2"), session.calls[0][1]["params"])
+        self.assertIn(("r18", "2"), session.calls[1][1]["params"])
         with self.assertRaises(ValueError):
-            await client.random(r18=1)
+            await client.random(r18=3)
 
     async def test_group_policy_disables_upstream_general_only_filter(self):
         lolicon = _SourceLolicon()
@@ -217,7 +219,7 @@ class LoliconClientTest(unittest.IsolatedAsyncioTestCase):
             "",
             policy=ContentSafetyPolicy(general_only_enabled=False),
         )
-        self.assertEqual(lolicon.calls[0][1]["r18"], 2)
+        self.assertEqual(lolicon.calls[0][1]["r18"], 1)
 
     async def test_untagged_lolicon_failure_uses_pixiv_recommended(self):
         pixiv = _SourcePixiv()
@@ -307,7 +309,7 @@ async def test_pixiv_fallback_to_lolicon_keeps_safety_and_aspect_params():
         policy=ContentSafetyPolicy(general_only_enabled=False),
     )
     assert lolicon.calls == [("search", "初音ミク", {
-        "count": 3, "aspect_ratio": "gt0.60lt0.90", "r18": 2,
+        "count": 3, "aspect_ratio": "gt0.60lt0.90", "r18": 1,
     })]
 
 

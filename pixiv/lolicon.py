@@ -49,8 +49,8 @@ class LoliconClient:
     ) -> list[dict[str, Any]]:
         if not self.available:
             raise RuntimeError("Lolicon 客户端已关闭")
-        if type(r18) is not int or r18 not in (0, 2):
-            raise ValueError("r18 must be 0 or 2")
+        if type(r18) is not int or r18 not in (0, 1, 2):
+            raise ValueError("r18 must be 0, 1, or 2")
         params: list[tuple[str, str]] = [
             ("r18", str(r18)),
             ("num", str(max(1, min(int(count), 20)))),
