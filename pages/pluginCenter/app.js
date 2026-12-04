@@ -1,4 +1,6 @@
-import * as policyState from "./policy-state.mjs";
+import * as settingsModule from "./settings.mjs";
+import { mountSafety } from "./safety.mjs";
+import { createSelect, createNumberControl, closeDialog, closeOpenSelect, animateContent, initializePresentation } from "./ui.mjs";
 const bridge = window.AstrBotPluginPage;
 
 const state = {
@@ -7,19 +9,16 @@ const state = {
   selectedGroup: "",
   rankingType: "today",
   trendDays: 7,
-  safety: { builtin_terms: [], custom_terms: [] },
-  policyScope: "group",
+  safety: { global_safety_terms: [], safety_groups: [] },
   blacklist: [],
   thumbs: {},
   members: [],
   memberQuery: "",
   memberTotal: 0,
-  memberOffset: 0,
-  memberPageSize: 50,
+  memberPage: 1,
   membersLoading: false,
   selectedMember: null,
   memberDialogTrigger: null,
-  loading: false,
   loaded: {
     overview: false,
     groups: false,
@@ -27,10 +26,23 @@ const state = {
     blacklist: false,
     members: false,
     cache: false,
+    settings: false,
   },
 };
 
+let settingsPage = null;
+let memberBoostSelect = null;
+let memberNumberControls = [];
+let rankingRequest = 0;
+let memberRequest = 0;
+let pendingMemberRead = null;
+let reloadJob = null;
+// 宿主已给出主题（首帧注入或 theme 参数）时不再跟随系统偏好。
+let hostThemeKnown = document.documentElement.getAttribute("data-theme-source") === "host"
+  || new URLSearchParams(window.location.search).has("theme");
+
 const MAX_BACKUP_BYTES = 5 * 1024 * 1024;
+const MEMBER_PAGE_SIZE = 20;
 const dateFormatter = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
   day: "2-digit",
@@ -41,17 +53,22 @@ const numberFormatter = new Intl.NumberFormat("zh-CN");
 
 const $ = (id) => document.getElementById(id);
 const els = {
-  overview: $("overview"),
+  safetyStatusSummary: $("safetyStatusSummary"),
   groupList: $("groupList"),
   selectedGroupName: $("selectedGroupName"),
   selectedGroupMeta: $("selectedGroupMeta"),
   activityTrack: $("activityTrack"),
   trendCaption: $("trendCaption"),
   rankingContent: $("rankingContent"),
+  rankingData: $("rankingData"),
+  rankingStatus: $("rankingStatus"),
   memberCount: $("memberCount"),
   memberSearch: $("memberSearch"),
   memberList: $("memberList"),
-  memberLoadMore: $("memberLoadMore"),
+  memberPager: $("memberPager"),
+  memberPrevPage: $("memberPrevPage"),
+  memberNextPage: $("memberNextPage"),
+  memberPageStatus: $("memberPageStatus"),
   memberDialog: $("memberDialog"),
   memberForm: $("memberForm"),
   memberDialogIdentity: $("memberDialogIdentity"),
@@ -62,13 +79,10 @@ const els = {
   memberStreakDays: $("memberStreakDays"),
   memberBoostStatus: $("memberBoostStatus"),
   memberBoostAction: $("memberBoostAction"),
+  memberBoostLabel: $("memberBoostLabel"),
   memberFormError: $("memberFormError"),
-  builtinTerms: $("builtinTerms"),
-  builtinCount: $("builtinCount"),
-  builtinSearch: $("builtinSearch"),
-  safetyStatusSummary: $("safetyStatusSummary"),
+
   customTerms: $("customTerms"),
-  customCount: $("customCount"),
   blacklistContent: $("blacklistContent"),
   blacklistCount: $("blacklistCount"),
   latestBackup: $("latestBackup"),
@@ -85,18 +99,8 @@ const els = {
   dialogMessage: $("dialogMessage"),
   globalError: $("globalError"),
   globalErrorMessage: $("globalErrorMessage"),
-  termError: $("termError"),
   blacklistError: $("blacklistError"),
-  policyList: $("policyList"), policySearch: $("policySearch"), policyAddBtn: $("policyAddBtn"),
-  policyAddDialog: $("policyAddDialog"), policyAddForm: $("policyAddForm"), policyAddInput: $("policyAddInput"),
-  policyAddCancel: $("policyAddCancel"), policyAddError: $("policyAddError"), policyEditorForm: $("policyEditorForm"), policyGroupId: $("policyGroupId"),
-  policyGeneralToggle: $("policyGeneralToggle"), policyBuiltinToggle: $("policyBuiltinToggle"), policySaveBtn: $("policySaveBtn"), policyDeleteBtn: $("policyDeleteBtn"), policyAddSubmit: $("policyAddSubmit"), policyError: $("policyError"), policyEditorStatus: $("policyEditorStatus"), policySavedAt: $("policySavedAt"),
-  policyGroupScopeBtn: $("policyGroupScopeBtn"), policyPrivateScopeBtn: $("policyPrivateScopeBtn"),
-  policyCount: $("policyCount"), policyEditorEmpty: $("policyEditorEmpty"),
-  policyIdLabel: $("policyIdLabel"), policyAddTitle: $("policyAddTitle"),
-  policyAddLabel: $("policyAddLabel"), policyScopeHint: $("policyScopeHint"),
-  policyRuleModeStatus: $("policyRuleModeStatus"), policyCustomTermInput: $("policyCustomTermInput"), policyCustomTermAddBtn: $("policyCustomTermAddBtn"), policyCustomTermList: $("policyCustomTermList"), policyCustomTermError: $("policyCustomTermError"), policyIllustIdInput: $("policyIllustIdInput"), policyIllustIdAddBtn: $("policyIllustIdAddBtn"), policyIllustIdList: $("policyIllustIdList"), policyIllustIdError: $("policyIllustIdError"),
-  policyBatchStatus: $("policyBatchStatus"),
+
 };
 
 function escapeHtml(value) {
@@ -167,17 +171,6 @@ async function apiPost(endpoint, body = {}) {
   return apiResult(await bridge.apiPost(endpoint, body));
 }
 
-async function loadFont() {
-  try {
-    const config = await apiGet("config");
-    if (!config.font_url) return;
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = config.font_url;
-    document.head.append(link);
-  } catch {  }
-}
-
 // Batch load thumbnails for blacklist
 async function loadBlacklistThumbnails() {
   const idsWithThumb = state.blacklist
@@ -198,20 +191,23 @@ async function loadBlacklistThumbnails() {
   }
 }
 
-async function reloadAll() {
-  if (state.loading) return;
-  state.loading = true;
+function reloadAll() {
+  if (!reloadJob) reloadJob = refreshAll().finally(() => { reloadJob = null; });
+  return reloadJob;
+}
+
+async function refreshAll() {
   const refreshButton = $("refreshBtn");
   setButtonBusy(refreshButton, true, "正在刷新…", "刷新数据");
   hideGlobalError();
   const failures = [];
-  let shouldLoadRanking = false;
+  let rankingJob;
   try {
     const [overviewResult, groupsResult, safetyResult, blacklistResult] =
       await Promise.allSettled([
         apiGet("overview"),
         apiGet("checkin-groups"),
-        apiGet("content-safety"),
+        safetyPanel.reload(),
         apiGet("image-blacklist"),
       ]);
 
@@ -239,30 +235,15 @@ async function reloadAll() {
         state.selectedGroup = state.groups[0]?.group_id || "";
       }
       renderGroups();
-      shouldLoadRanking = true;
+      rankingJob = loadRanking();
     } else {
       failures.push(errorMessage(groupsResult.reason, "群列表读取失败"));
       if (!state.loaded.groups) renderGroupsError();
     }
 
-    if (safetyResult.status === "fulfilled") {
-      state.safety = safetyResult.value;
-      state.loaded.safety = true;
-      renderSafety();
-    } else {
+    if (safetyResult.status === "rejected") {
       failures.push(errorMessage(safetyResult.reason, "内容安全数据读取失败"));
       if (!state.loaded.safety) renderSafetyError();
-    }
-
-    const policyResults = await Promise.allSettled([
-      reloadPolicies("group"),
-      reloadPolicies("private"),
-    ]);
-    if (policyResults[0].status === "rejected") {
-      failures.push(errorMessage(policyResults[0].reason, "群策略读取失败"));
-    }
-    if (policyResults[1].status === "rejected") {
-      failures.push(errorMessage(policyResults[1].reason, "私聊策略读取失败"));
     }
 
     if (blacklistResult.status === "fulfilled") {
@@ -277,11 +258,11 @@ async function reloadAll() {
       if (!state.loaded.blacklist) renderBlacklistError();
     }
 
-    if (shouldLoadRanking) await loadRanking();
+    if (rankingJob) await rankingJob;
 
-    if (state.loaded.members) {
+    if (state.loaded.members || state.membersLoading) {
       try {
-        await loadMembers({ reset: true });
+        await loadMembers();
       } catch (error) {
         failures.push(errorMessage(error, "成员资料读取失败"));
       }
@@ -292,35 +273,27 @@ async function reloadAll() {
       showToast("部分数据加载失败，可重试", "error");
     }
   } finally {
-    state.loading = false;
     setButtonBusy(refreshButton, false, "正在刷新…", "刷新数据");
   }
 }
 
 function renderOverview() {
   const data = state.overview;
-  const metrics = [
-    ["今日群签到", formatCount(data.today_checkins)],
-    ["今日活跃群", formatCount(data.active_groups)],
-    ["本月签到用户", formatCount(data.month_users)],
-    ["作品黑名单", formatCount(data.blacklist_count)],
-    ["自定义安全词", formatCount(data.custom_term_count)],
-    ["最近备份", data.latest_backup_at ? formatDate(data.latest_backup_at) : "无"],
-  ];
-  els.overview.innerHTML = metrics.map(([label, value]) => `
-    <div class="metric"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>
-  `).join("");
+  const terms = formatCount(
+    data.custom_term_count ?? state.safety.global_safety_terms?.length ?? 0,
+  );
+  const blacklist = formatCount(data.blacklist_count ?? state.blacklist.length ?? 0);
+  els.safetyStatusSummary.textContent =
+    `全局词 ${terms} · 作品黑名单 ${blacklist} · 未分组默认关闭 R18`;
 }
 
 function renderOverviewError() {
-  els.overview.innerHTML = '<div class="metric-error">运行概览暂时无法读取，请使用上方“重新加载”。</div>';
+  els.safetyStatusSummary.textContent = "安全摘要读取失败，请重新加载";
 }
 
 function renderGroups() {
   if (!state.groups.length) {
     els.groupList.innerHTML = '<div class="empty">群排行将在群成员首次签到后出现</div>';
-    els.selectedGroupName.textContent = "暂无群签到数据";
-    els.selectedGroupMeta.textContent = "GROUP SCOPE EMPTY";
     return;
   }
   els.groupList.innerHTML = state.groups.map((group) => {
@@ -328,23 +301,20 @@ function renderGroups() {
     const groupMeta = `群号: ${group.group_id} (${group.platform})`;
     return `
     <button class="group-button${group.group_id === state.selectedGroup ? " active" : ""}"
-      type="button" data-group="${escapeHtml(group.group_id)}" title="${escapeHtml(groupName)} - ${escapeHtml(groupMeta)}">
+      type="button" aria-pressed="${group.group_id === state.selectedGroup}"
+      data-group="${escapeHtml(group.group_id)}" title="${escapeHtml(groupName)} - ${escapeHtml(groupMeta)}">
       <strong title="${escapeHtml(groupName)}">${escapeHtml(groupName)}</strong>
       <small title="${escapeHtml(groupMeta)}">${escapeHtml(groupMeta)}</small>
       <small>今日 ${formatCount(group.today_count)} · 本月 ${formatCount(group.month_count)}</small>
     </button>
   `;
   }).join("");
-  els.groupList.querySelectorAll("[data-group]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      state.selectedGroup = button.dataset.group || "";
-      renderGroups();
-      await loadRanking();
-    });
-  });
-  const group = currentGroup();
-  els.selectedGroupName.textContent = group?.group_name || group?.group_id || "群签到轨道";
-  els.selectedGroupMeta.textContent = `${group?.platform || "unknown"} / GROUP ${group?.group_id || "-"}`;
+}
+
+function renderRankingGroup(group) {
+  els.selectedGroupName.textContent = group?.group_name || group?.group_id || "暂无群签到数据";
+  els.selectedGroupMeta.textContent = group
+    ? `${group.platform || "unknown"} / GROUP ${group.group_id}` : "尚未选择群聊";
 }
 
 function renderGroupsError() {
@@ -356,54 +326,71 @@ function renderGroupsError() {
 }
 
 async function loadRanking() {
-  if (!state.selectedGroup) {
+  const request = ++rankingRequest;
+  const group = currentGroup();
+  const { rankingType, trendDays } = state;
+  if (!group) {
+    renderRankingGroup(null);
     els.activityTrack.innerHTML = "";
     els.rankingContent.innerHTML = '<div class="empty">等待选择群聊数据</div>';
+    els.rankingStatus.textContent = "";
+    els.rankingData.setAttribute("aria-busy", "false");
     return;
   }
-  els.rankingContent.innerHTML = '<div class="empty">正在读取榜单，请稍候…</div>';
+  els.rankingStatus.textContent = "正在更新榜单…";
+  els.rankingData.setAttribute("aria-busy", "true");
   try {
     const [ranking, trend] = await Promise.all([
       apiGet("checkin-ranking", {
-        group_id: state.selectedGroup,
-        type: state.rankingType,
+        group_id: group.group_id,
+        type: rankingType,
         limit: 100,
       }),
       apiGet("checkin-trend", {
-        group_id: state.selectedGroup,
-        days: state.trendDays,
+        group_id: group.group_id,
+        days: trendDays,
       }),
     ]);
-    renderRanking(ranking);
-    renderTrend(trend.trend || []);
+    if (request !== rankingRequest) return;
+    renderRankingGroup(group);
+    renderRanking(ranking, rankingType);
+    renderTrend(trend.trend || [], trendDays);
+    animateContent(els.rankingData);
   } catch (error) {
+    if (request !== rankingRequest) return;
+    renderRankingGroup(group);
+    renderTrend([], trendDays);
     els.rankingContent.innerHTML = `
       <div class="empty error">
         <p>读取榜单失败：${escapeHtml(error.message)}</p>
-        <button type="button" id="retryRankingBtn" class="danger">重新加载</button>
+        <button type="button" id="retryRankingBtn" class="btn">重新加载</button>
       </div>`;
     const retryBtn = $("retryRankingBtn");
     if (retryBtn) {
       retryBtn.addEventListener("click", loadRanking);
     }
+  } finally {
+    if (request === rankingRequest) {
+      els.rankingStatus.textContent = "";
+      els.rankingData.setAttribute("aria-busy", "false");
+    }
   }
 }
 
-function renderRanking(result) {
+function renderRanking(result, rankingType) {
   const entries = Array.isArray(result.entries) ? result.entries : [];
   if (!entries.length) {
     els.rankingContent.innerHTML = '<div class="empty">当前榜单还没有记录，快去签到吧！</div>';
     return;
   }
-  const units = { month: "天", streak: "天", total: "天" };
   els.rankingContent.innerHTML = entries.map((entry) => {
     const raw = String(entry.value ?? "");
     let value = "";
-    if (state.rankingType === "today") {
+    if (rankingType === "today") {
       const match = raw.match(/\d{2}:\d{2}:\d{2}/);
       value = match ? match[0] : (raw.slice(11, 19) || raw);
     } else {
-      value = `${raw}${units[state.rankingType] || "天"}`;
+      value = `${raw}天`;
     }
     return `
       <div class="ranking-row">
@@ -414,10 +401,10 @@ function renderRanking(result) {
   }).join("");
 }
 
-function renderTrend(trend) {
+function renderTrend(trend, days) {
   const max = Math.max(1, ...trend.map((item) => Number(item.count || 0)));
-  els.activityTrack.className = `activity-track${state.trendDays === 30 ? " days-30" : ""}`;
-  els.trendCaption.textContent = `最近 ${state.trendDays} 天`;
+  els.activityTrack.className = `activity-track${days === 30 ? " days-30" : ""}`;
+  els.trendCaption.textContent = `最近 ${days} 天`;
   els.activityTrack.innerHTML = trend.map((item) => {
     const count = Number(item.count || 0);
     const date = String(item.date || "");
@@ -430,9 +417,21 @@ function renderTrend(trend) {
   }).join("");
 }
 
+function memberPageCount(total) {
+  return Math.max(1, Math.ceil(total / MEMBER_PAGE_SIZE));
+}
+
+function updateMemberPager() {
+  const pages = memberPageCount(state.memberTotal);
+  els.memberPager.hidden = pages === 1;
+  els.memberPrevPage.disabled = state.membersLoading || state.memberPage <= 1;
+  els.memberNextPage.disabled = state.membersLoading || state.memberPage >= pages;
+  els.memberPageStatus.textContent = state.membersLoading
+    ? "正在加载…" : `第 ${formatCount(state.memberPage)} / ${formatCount(pages)} 页`;
+}
+
 function renderMembers() {
-  els.memberCount.textContent = `${formatCount(state.members.length)} / ${formatCount(state.memberTotal)} 位`;
-  els.memberLoadMore.hidden = state.members.length >= state.memberTotal;
+  els.memberCount.textContent = `共 ${formatCount(state.memberTotal)} 位`;
   if (!state.members.length) {
     els.memberList.innerHTML = state.memberQuery
       ? '<div class="empty">没有找到匹配的签到成员</div>'
@@ -456,7 +455,7 @@ function renderMembers() {
       <div class="member-metric"><small>好感度</small><strong>${Number(member.affection || 0).toFixed(2)}</strong></div>
       <div class="member-metric"><small>累计签到</small><strong>${formatCount(member.total_days)} 天</strong></div>
       <div class="member-metric"><small>连续签到</small><strong>${formatCount(member.streak_days)} 天</strong></div>
-      <button class="member-edit" type="button" data-edit-member="${escapeHtml(member.user_id)}"
+      <button class="btn btn-sm member-edit" type="button" data-edit-member="${escapeHtml(member.user_id)}"
         aria-label="编辑 ${escapeHtml(member.username || member.user_id)} 的签到数值">编辑</button>
     </article>
   `;
@@ -472,34 +471,53 @@ function renderMembers() {
 function renderMembersError(message = "成员资料读取失败，请重新加载。") {
   els.memberCount.textContent = "读取失败";
   els.memberList.innerHTML = `<div class="empty error">${escapeHtml(message)}</div>`;
-  els.memberLoadMore.hidden = true;
 }
 
-async function loadMembers({ reset = false } = {}) {
-  if (state.membersLoading) return;
+async function loadMembers(
+  page = pendingMemberRead?.page ?? state.memberPage,
+  query = pendingMemberRead?.query ?? state.memberQuery,
+) {
+  const request = ++memberRequest;
+  pendingMemberRead = { page, query };
   state.membersLoading = true;
-  if (reset) {
-    state.memberOffset = 0;
-    state.members = [];
+  updateMemberPager();
+  els.memberList.setAttribute("aria-busy", "true");
+  if (!state.loaded.members) {
     els.memberList.innerHTML = '<div class="empty">正在读取成员资料…</div>';
   }
   try {
-    const result = await apiGet("checkin-members", {
-      query: state.memberQuery,
-      limit: state.memberPageSize,
-      offset: state.memberOffset,
-    });
-    const incoming = Array.isArray(result.members) ? result.members : [];
-    state.members = reset ? incoming : state.members.concat(incoming);
-    state.memberTotal = Number(result.total || 0);
-    state.memberOffset = state.members.length;
-    state.loaded.members = true;
-    renderMembers();
+    while (true) {
+      const result = await apiGet("checkin-members", {
+        query,
+        limit: MEMBER_PAGE_SIZE,
+        offset: (page - 1) * MEMBER_PAGE_SIZE,
+      });
+      if (request !== memberRequest) return false;
+      const total = Number(result.total || 0);
+      const lastPage = memberPageCount(total);
+      if (page > lastPage) {
+        page = lastPage;
+        continue;
+      }
+      state.members = Array.isArray(result.members) ? result.members : [];
+      state.memberTotal = total;
+      state.memberPage = page;
+      state.memberQuery = query;
+      state.loaded.members = true;
+      renderMembers();
+      return true;
+    }
   } catch (error) {
-    renderMembersError(error.message);
+    if (request !== memberRequest) return false;
+    if (!state.loaded.members) renderMembersError(error.message);
     throw error;
   } finally {
-    state.membersLoading = false;
+    if (request === memberRequest) {
+      pendingMemberRead = null;
+      state.membersLoading = false;
+      els.memberList.setAttribute("aria-busy", "false");
+      updateMemberPager();
+    }
   }
 }
 
@@ -512,9 +530,10 @@ function openMemberEditor(member, trigger) {
   els.memberAffection.value = Number(member.affection ?? 0).toFixed(2);
   els.memberTotalDays.value = String(member.total_days ?? 0);
   els.memberStreakDays.value = String(member.streak_days ?? 0);
+  memberNumberControls.forEach(control => control.refresh());
   els.memberBoostStatus.textContent = member.boost_status || "无加持";
   els.memberBoostStatus.className = `boost-badge${member.boost_active ? " active" : ""}`;
-  els.memberBoostAction.value = "keep";
+  if (memberBoostSelect) memberBoostSelect.value = "keep";
   els.memberFormError.textContent = "";
   els.memberDialog.showModal();
   els.memberCoins.focus();
@@ -528,7 +547,7 @@ function readMemberForm() {
     affection: Number(els.memberAffection.value),
     total_days: Number(els.memberTotalDays.value),
     streak_days: Number(els.memberStreakDays.value),
-    boost_action: els.memberBoostAction.value || "keep",
+    boost_action: memberBoostSelect?.value || "keep",
   };
   const integers = [
     ["金币", values.coins],
@@ -550,297 +569,20 @@ function readMemberForm() {
   return values;
 }
 
-function renderSafety() {
-  const query = els.builtinSearch.value.trim().toLocaleLowerCase("zh-CN");
-  const builtin = (state.safety.builtin_terms || []).filter((term) =>
-    String(term).toLocaleLowerCase("zh-CN").includes(query));
-  const custom = state.safety.custom_terms || [];
-  els.builtinCount.textContent = `${state.safety.builtin_terms?.length || 0} 项 / 只读`;
-  els.customCount.textContent = `${custom.length} 项`;
-
-  els.builtinTerms.innerHTML = builtin.map((term) => `<span>${escapeHtml(term)}</span>`).join("") || '<div class="empty">没有匹配的内置词</div>';
-  els.customTerms.innerHTML = custom.map((item) => `
-    <div class="term-item">
-      <span><strong>${escapeHtml(item.term)}</strong><small> (${escapeHtml(formatDate(item.added_at))})</small></span>
-      <button type="button" data-remove-term="${escapeHtml(item.term)}">删除</button>
-    </div>
-  `).join("") || '<div class="empty">还没有自定义屏蔽词</div>';
-
-  els.customTerms.querySelectorAll("[data-remove-term]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const term = button.dataset.removeTerm;
-      if (!await confirmAction("删除自定义屏蔽词", `确认要删除屏蔽词“${term}”吗？`)) return;
-      button.disabled = true;
-      try {
-        await apiPost("content-safety/terms/remove", { term });
-        showToast("自定义屏蔽词已成功删除");
-        await reloadSafety();
-      } catch (error) {
-        button.disabled = false;
-        showToast(error.message, "error");
-      }
-    });
-  });
-}
+const safetyPanel = mountSafety({ apiGet, apiPost, escapeHtml, showToast, confirmAction, onChange(value) {
+  state.safety = value;
+  state.loaded.safety = true;
+  state.overview.custom_term_count = value.global_safety_terms.length;
+  if (state.loaded.overview) renderOverview();
+} });
 
 function renderSafetyError() {
-  els.builtinCount.textContent = "读取失败";
-  els.customCount.textContent = "读取失败";
-  els.builtinTerms.innerHTML = '<div class="empty error">内置安全词暂时无法读取。</div>';
-  els.customTerms.innerHTML = '<div class="empty error">自定义安全词暂时无法读取。</div>';
-}
-
-const policyByScope = {
-  group: policyState.createPolicyBucket("group"),
-  private: policyState.createPolicyBucket("private"),
-};
-
-function activePolicyDefinition(scope = state.policyScope) {
-  return policyState.POLICY_SCOPES[scope] || policyState.POLICY_SCOPES.group;
-}
-
-function activePolicyBucket(scope = state.policyScope) {
-  return policyByScope[scope];
-}
-
-function setPolicyBucket(scope, bucket) {
-  policyByScope[scope] = bucket;
-  return bucket;
-}
-
-function renderPolicyManager() {
-  if (!els.policyList) return;
-  const scope = state.policyScope;
-  const bucket = activePolicyBucket();
-  const definition = activePolicyDefinition();
-  const busy = bucket.loading || bucket.saving || bucket.deleting || bucket.applying;
-  const query = bucket.search.trim().toLocaleLowerCase("zh-CN");
-  const rows = bucket.records.filter((record) =>
-    policyState.policyRecordId(scope, record).toLocaleLowerCase("zh-CN").includes(query),
-  );
-
-  els.policyGroupScopeBtn.setAttribute("aria-pressed", String(scope === "group"));
-  els.policyPrivateScopeBtn.setAttribute("aria-pressed", String(scope === "private"));
-  els.policyGroupScopeBtn.disabled = busy;
-  els.policyPrivateScopeBtn.disabled = busy;
-  els.policyCount.textContent = String(bucket.records.length);
-  els.policyScopeHint.textContent = `按${definition.idLabel}独立保存；删除后恢复严格策略。`;
-  els.policyIdLabel.textContent = definition.idLabel;
-  els.policyAddTitle.textContent = `添加${definition.objectLabel}策略`;
-  els.policyAddLabel.textContent = definition.idLabel;
-  els.policyAddInput.placeholder = `请输入${definition.idLabel}`;
-  if (document.activeElement !== els.policySearch) els.policySearch.value = bucket.search;
-
-  els.policyList.innerHTML = rows.map((record) => {
-    const id = policyState.policyRecordId(scope, record);
-    const active = id === bucket.selectedId;
-    return `<button type="button" class="policy-list-item${active ? " active" : ""}"
-      data-policy-id="${escapeHtml(id)}" aria-pressed="${String(active)}"${busy ? " disabled" : ""}>
-      <strong>${escapeHtml(id)}</strong>
-      <small><span class="policy-badge">${record.general_only_enabled ? "仅普通" : "允许敏感"}</span>
-      <span class="policy-badge">${record.builtin_terms_enabled ? "内置词开启" : "内置词关闭"}</span></small>
-    </button>`;
-  }).join("") || `<div class="empty policy-empty">
-    ${bucket.loading ? "正在读取策略…" : `暂无${definition.objectLabel}策略。`}
-    ${bucket.loading ? "" : `<button type="button" class="empty-action" data-policy-empty-add>添加${definition.objectLabel}策略</button>`}
-  </div>`;
-
-  els.policyList.querySelectorAll("[data-policy-id]").forEach((button) =>
-    button.addEventListener("click", () => requestPolicySelection(button.dataset.policyId)));
-  els.policyList.querySelector("[data-policy-empty-add]")?.addEventListener(
-    "click", () => els.policyAddBtn.click(),
-  );
-
-  const draft = bucket.draft;
-  els.policyEditorEmpty.hidden = Boolean(draft);
-  els.policyEditorForm.hidden = !draft;
-  els.policyGroupId.value = draft ? policyState.policyRecordId(scope, draft) : "";
-  els.policyGeneralToggle.checked = draft?.general_only_enabled === true;
-  els.policyBuiltinToggle.checked = draft?.builtin_terms_enabled === true;
-  els.policyRuleModeStatus.textContent = draft?.builtin_terms_enabled ? "全局规则模式：使用内置安全词、全局自定义屏蔽词和全局作品黑名单；忽略本会话独立列表。" : "独立规则模式：仅使用本会话独立屏蔽词和作品 ID；不读取全局列表。";
-  const renderItems = (field, root, errorRoot) => { const values = draft?.[field] || []; root.innerHTML = values.map((value, index) => `<span class="policy-chip">${escapeHtml(value)}<button type="button" data-policy-remove="${field}" data-policy-index="${index}" aria-label="删除 ${escapeHtml(value)}">×</button></span>`).join(""); root.querySelectorAll("[data-policy-remove]").forEach((button) => button.addEventListener("click", () => { try { setPolicyBucket(scope, policyState.removePolicyListItem(activePolicyBucket(), field, Number(button.dataset.policyIndex))); renderPolicyManager(); } catch (error) { errorRoot.textContent = error.message; } })); };
-  renderItems("custom_terms", els.policyCustomTermList, els.policyCustomTermError); renderItems("blacklisted_illust_ids", els.policyIllustIdList, els.policyIllustIdError);
-  els.policySavedAt.textContent = draft?.updated_at ? `保存于 ${formatDate(draft.updated_at)}` : "尚无保存记录";
-  els.policyEditorStatus.textContent = bucket.error
-    ? "操作失败"
-    : busy ? "正在处理…" : draft ? (policyState.hasUnsavedPolicyDraft(bucket) ? "有未保存修改" : "已保存") : "未选择";
-  els.policyError.textContent = bucket.error;
-
-  [els.policySearch, els.policyAddBtn].forEach((control) => { control.disabled = busy; });
-  [els.policyGeneralToggle, els.policyBuiltinToggle, els.policySaveBtn, els.policyDeleteBtn]
-    .forEach((control) => { control.disabled = busy || !draft; });
-  [els.policyAddInput, els.policyAddCancel, els.policyAddSubmit]
-    .forEach((control) => { control.disabled = busy; });
-  els.policyEditorForm.setAttribute("aria-busy", String(busy));
-  els.policyAddForm.setAttribute("aria-busy", String(busy));
-  const dirty = draft && policyState.hasUnsavedPolicyDraft(bucket);
-  els.policyBatchStatus.textContent = dirty ? "请先保存当前修改再批量应用。" : "";
-  els.policyBatchStatus.hidden = !dirty;
-  document.querySelectorAll("[data-policy-field][data-policy-target]").forEach((control) => { control.disabled = busy || dirty || !draft; });
-  document.querySelectorAll("[data-policy-remove]").forEach((control) => { control.disabled = busy; });
-  [els.policyCustomTermInput, els.policyCustomTermAddBtn, els.policyIllustIdInput, els.policyIllustIdAddBtn].forEach((control) => { if (control) control.disabled = busy || !draft; });
-}
-
-async function confirmPolicyDraftDiscard(message) {
-  const bucket = activePolicyBucket();
-  if (!policyState.hasUnsavedPolicyDraft(bucket)) return true;
-  if (!await confirmAction("放弃未保存修改", message)) return false;
-  setPolicyBucket(state.policyScope, policyState.discardPolicyDraft(bucket));
-  return true;
-}
-
-async function requestPolicyScopeChange(scope) {
-  if (scope === state.policyScope || !policyByScope[scope]) return;
-  if (!await confirmPolicyDraftDiscard("切换会话类型将放弃当前草稿，确认继续吗？")) return;
-  state.policyScope = scope;
-  renderPolicyManager();
-  if (!activePolicyBucket().loaded) await reloadPolicies(scope);
-}
-
-async function requestPolicySelection(id) {
-  if (!await confirmPolicyDraftDiscard("切换会话将放弃当前草稿，确认继续吗？")) return;
-  setPolicyBucket(
-    state.policyScope,
-    policyState.selectPolicyRecord(activePolicyBucket(), state.policyScope, id),
-  );
-  renderPolicyManager();
-}
-
-async function reloadPolicies(scope = state.policyScope) {
-  const bucket = activePolicyBucket(scope);
-  if (bucket.loading) return;
-  const definition = activePolicyDefinition(scope);
-  const preferredId = bucket.selectedId;
-  setPolicyBucket(scope, { ...bucket, loading: true, error: "" });
-  if (scope === state.policyScope) renderPolicyManager();
-  try {
-    const result = await apiGet(definition.listEndpoint);
-    setPolicyBucket(
-      scope,
-      policyState.replacePolicyRecords(
-        activePolicyBucket(scope), scope, result[definition.listKey] || [], preferredId,
-      ),
-    );
-  } catch (error) {
-    setPolicyBucket(scope, { ...activePolicyBucket(scope), error: error.message || "读取失败" });
-    throw error;
-  } finally {
-    setPolicyBucket(scope, { ...activePolicyBucket(scope), loading: false });
-    if (scope === state.policyScope) renderPolicyManager();
-  }
-}
-
-async function addPolicy(id) {
-  const scope = state.policyScope;
-  const definition = activePolicyDefinition();
-  const bucket = activePolicyBucket();
-  if (bucket.saving) return;
-  setPolicyBucket(scope, { ...bucket, saving: true, error: "" });
-  renderPolicyManager();
-  try {
-    const result = await apiPost(definition.saveEndpoint, {
-      [definition.idKey]: id,
-      general_only_enabled: true,
-      builtin_terms_enabled: true,
-      custom_terms: [], blacklisted_illust_ids: [],
-    });
-    setPolicyBucket(
-      scope,
-      policyState.upsertPolicyRecord(activePolicyBucket(), scope, result[definition.recordKey]),
-    );
-  } catch (error) {
-    setPolicyBucket(scope, {
-      ...policyState.discardPolicyDraft(bucket),
-      error: error.message || "保存失败",
-    });
-    throw error;
-  } finally {
-    setPolicyBucket(scope, { ...activePolicyBucket(scope), saving: false });
-    renderPolicyManager();
-  }
-}
-
-async function savePolicy() {
-  const scope = state.policyScope;
-  const definition = activePolicyDefinition();
-  const bucket = activePolicyBucket();
-  if (!bucket.draft || bucket.saving) return;
-  const draft = {
-    ...bucket.draft,
-    general_only_enabled: els.policyGeneralToggle.checked,
-    builtin_terms_enabled: els.policyBuiltinToggle.checked,
-  };
-  setPolicyBucket(scope, { ...bucket, draft, saving: true, error: "" });
-  renderPolicyManager();
-  try {
-    const result = await apiPost(definition.saveEndpoint, {
-      [definition.idKey]: policyState.policyRecordId(scope, draft),
-      general_only_enabled: draft.general_only_enabled,
-      builtin_terms_enabled: draft.builtin_terms_enabled,
-      custom_terms: draft.custom_terms || [], blacklisted_illust_ids: draft.blacklisted_illust_ids || [],
-    });
-    setPolicyBucket(
-      scope,
-      policyState.upsertPolicyRecord(activePolicyBucket(), scope, result[definition.recordKey]),
-    );
-  } catch (error) {
-    setPolicyBucket(scope, {
-      ...policyState.discardPolicyDraft(bucket),
-      error: error.message || "保存失败",
-    });
-    throw error;
-  } finally {
-    setPolicyBucket(scope, { ...activePolicyBucket(scope), saving: false });
-    renderPolicyManager();
-  }
-}
-
-async function applyPolicyField(field, target) {
-  const sourceScope = state.policyScope, bucket = activePolicyBucket();
-  if (!bucket.selectedId || bucket.applying) return;
-  if (policyState.hasUnsavedPolicyDraft(activePolicyBucket())) { showToast("请先保存当前修改再批量应用。", "error"); return; }
-  setPolicyBucket(sourceScope, { ...bucket, applying: true, error: "" }); renderPolicyManager();
-  try {
-    const result = await apiPost("content-safety/policies/apply-field", policyState.buildPolicyBatchRequest(sourceScope, bucket.selectedId, field, target));
-    showToast(`已应用到 ${result.updated_count} 条策略`);
-    for (const refreshScope of policyState.policyBatchRefreshScopes(target)) await reloadPolicies(refreshScope);
-  } catch (error) { setPolicyBucket(sourceScope, { ...activePolicyBucket(), error: error.message || "批量应用失败" }); throw error;
-  } finally { setPolicyBucket(sourceScope, { ...activePolicyBucket(sourceScope), applying: false }); if (state.policyScope === sourceScope) renderPolicyManager(); }
-}
-
-async function deletePolicy() {
-  const scope = state.policyScope;
-  const definition = activePolicyDefinition();
-  const bucket = activePolicyBucket();
-  const id = bucket.selectedId;
-  if (!id || bucket.deleting) return false;
-  if (!await confirmAction("删除策略", `删除该${definition.objectLabel}策略后将恢复默认严格设置，确认继续吗？`)) return false;
-  setPolicyBucket(scope, { ...bucket, deleting: true, error: "" });
-  renderPolicyManager();
-  try {
-    await apiPost(definition.removeEndpoint, { [definition.idKey]: id });
-    setPolicyBucket(
-      scope,
-      policyState.removePolicyRecord(activePolicyBucket(), scope, id),
-    );
-    return true;
-  } catch (error) {
-    setPolicyBucket(scope, { ...bucket, error: error.message || "删除失败" });
-    throw error;
-  } finally {
-    setPolicyBucket(scope, { ...activePolicyBucket(scope), deleting: false });
-    renderPolicyManager();
-    if (!activePolicyBucket().records.length) requestAnimationFrame(() => els.policyAddBtn.focus());
-  }
+  els.customTerms.textContent = "安全规则读取失败，请刷新后重试。";
 }
 
 async function reloadSafety() {
   try {
-    state.safety = await apiGet("content-safety");
-    state.loaded.safety = true;
-    state.overview.custom_term_count = state.safety.custom_terms?.length || 0;
-    renderSafety();
-    if (state.loaded.overview) renderOverview();
+    await safetyPanel.reload();
   } catch (error) {
     renderSafetyError();
     showGlobalError([errorMessage(error, "内容安全数据读取失败")]);
@@ -865,7 +607,7 @@ function renderBlacklist() {
           <small>${escapeHtml(item.author || "作者未知")} · ${escapeHtml(item.reason || "未填写加入原因")} · ${escapeHtml(item.added_by || "管理员")}</small>
         </span>
         <span class="blacklist-meta">${escapeHtml(formatDate(item.added_at))}</span>
-        <button type="button" data-remove-illust="${escapeHtml(item.illust_id)}">解除</button>
+        <button class="btn btn-sm btn-quiet btn-danger-quiet" type="button" data-remove-illust="${escapeHtml(item.illust_id)}">解除</button>
       </div>
     `;
   }).join("") || '<div class="empty">作品黑名单为空</div>';
@@ -882,8 +624,8 @@ function renderBlacklist() {
       if (!await confirmAction("解除作品黑名单", `确定要将作品 ID ${illustId} 移出黑名单吗？`)) return;
       button.disabled = true;
       try {
-        await apiPost("image-blacklist/remove", { illust_id: illustId });
-        showToast("作品已成功移出黑名单");
+        const result = await apiPost("image-blacklist/remove", { illust_id: illustId });
+        showToast(result.warning || "作品已移出黑名单");
         await reloadBlacklist();
       } catch (error) {
         button.disabled = false;
@@ -959,34 +701,51 @@ function backupFileError(file) {
   return "";
 }
 
+function tabButtons() {
+  return [...document.querySelectorAll(".nav-tabs [data-view]")];
+}
+
 function switchView(name) {
-  const validNames = new Set(["ranking", "members", "safety", "policies", "data"]);
+  closeOpenSelect();
+  const validNames = new Set(["ranking", "members", "safety", "policies", "data", "settings"]);
   if (!validNames.has(name)) name = "ranking";
-  document.querySelectorAll(".workspace-nav [data-view]").forEach((button) =>
-    button.classList.toggle("active", button.dataset.view === name));
-  document.querySelectorAll(".workspace").forEach((view) =>
-    view.classList.toggle("active", view.id === `${name}View`));
-  document.querySelectorAll(".workspace-nav [data-view]").forEach((button) => {
-    button.setAttribute("aria-current", button.dataset.view === name ? "page" : "false");
+  for (const button of tabButtons()) {
+    const active = button.dataset.view === name;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", active ? "true" : "false");
+    button.tabIndex = active ? 0 : -1;
+  }
+  document.querySelectorAll(".view").forEach((view) => {
+    const active = view.id === `${name}View`;
+    view.classList.toggle("active", active);
+    view.hidden = !active;
   });
+  document.documentElement.dataset.view = name;
+  animateContent(name === "settings" ? $("settingsGroups") : $(`${name}View`));
+  moveTabIndicator();
   history.replaceState(null, "", `#${name}`);
-  if (name === "members" && !state.loaded.members) {
-    loadMembers({ reset: true }).catch((error) => {
+  if (name === "members" && !state.loaded.members && !state.membersLoading) {
+    loadMembers().catch((error) => {
       showGlobalError([errorMessage(error, "成员资料读取失败")]);
     });
   }
   if (name === "data" && !state.loaded.cache) {
     loadCacheStorage();
   }
-  if (name === "policies" && els.policyList && !activePolicyBucket().loaded) {
-    reloadPolicies().catch((error) => showToast(error.message, "error"));
+  if ((name === "policies" || name === "safety") && !state.loaded.safety) {
+    reloadSafety().catch((error) => showToast(error.message, "error"));
+  }
+  if (name === "settings" && settingsPage && !state.loaded.settings) {
+    settingsPage.load().then(() => { state.loaded.settings = true; })
+      .catch((error) => showToast(error.message || "设置读取失败", "error"));
   }
 }
 
-function confirmAction(title, message) {
+function confirmAction(title, message, confirmLabel = "确认执行") {
   const triggerEl = document.activeElement;
   els.dialogTitle.textContent = title;
   els.dialogMessage.textContent = message;
+  $("dialogConfirm").textContent = confirmLabel;
   els.dialog.showModal();
   return new Promise((resolve) => {
     const onClose = () => {
@@ -1000,9 +759,88 @@ function confirmAction(title, message) {
   });
 }
 
+function applyTheme(isDark) {
+  const dark = typeof isDark === "boolean"
+    ? isDark
+    : Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+  document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  document.querySelector('meta[name="theme-color"]')?.setAttribute(
+    "content", dark ? "#2c2736" : "#fcfaff",
+  );
+}
+
+function followHostTheme() {
+  if (!bridge) return;
+  const current = bridge.getContext?.();
+  if (typeof current?.isDark === "boolean") {
+    hostThemeKnown = true;
+    applyTheme(current.isDark);
+  }
+  bridge.onContext?.((next) => {
+    if (typeof next?.isDark !== "boolean") return;
+    hostThemeKnown = true;
+    applyTheme(next.isDark);
+  });
+  window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", (event) => {
+    if (!hostThemeKnown) applyTheme(event.matches);
+  });
+}
+
+function mountMemberBoostSelect() {
+  memberBoostSelect = createSelect({
+    name: "boost_action",
+    labelledBy: els.memberBoostLabel?.id || "",
+    value: "keep",
+    options: [
+      { value: "keep", label: "保持当前加持不变" },
+      { value: "clear", label: "清除加持（重置为无加持）" },
+      { value: "add_1", label: "延长 1 天双倍好感加持" },
+      { value: "add_3", label: "延长 3 天双倍好感加持" },
+      { value: "add_7", label: "延长 7 天双倍好感加持" },
+    ],
+  });
+  els.memberBoostAction.replaceChildren(memberBoostSelect);
+}
+
 function bindEvents() {
-  document.querySelectorAll(".workspace-nav [data-view]").forEach((button) =>
+  initializePresentation();
+  memberNumberControls = [...els.memberForm.querySelectorAll('input[type="number"]')].map(input => {
+    const parent = input.parentElement;
+    const control = createNumberControl(input, input.labels[0].textContent.trim());
+    parent.append(control);
+    return control;
+  });
+  mountMemberBoostSelect();
+  document.querySelectorAll(".nav-tabs [data-view]").forEach((button) =>
     button.addEventListener("click", () => switchView(button.dataset.view)));
+
+  // 自动激活：方向键/Home/End 移动焦点同时切换面板，与鼠标点击一致。
+  $("navTabs").addEventListener("keydown", (event) => {
+    const tabs = tabButtons();
+    const index = tabs.indexOf(event.target);
+    if (index < 0) return;
+    let next = null;
+    if (event.key === "ArrowRight") next = index + 1;
+    else if (event.key === "ArrowLeft") next = index - 1;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tabs.length - 1;
+    if (next === null) return;
+    event.preventDefault();
+    const target = tabs[(next + tabs.length) % tabs.length];
+    target.focus();
+    switchView(target.dataset.view);
+  });
+
+  els.groupList.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-group]");
+    if (!button || button.dataset.group === state.selectedGroup) return;
+    state.selectedGroup = button.dataset.group;
+    for (const option of els.groupList.querySelectorAll("[data-group]")) {
+      option.classList.toggle("active", option === button);
+      option.setAttribute("aria-pressed", String(option === button));
+    }
+    loadRanking();
+  });
 
   document.querySelectorAll("[data-rank]").forEach((button) => button.addEventListener("click", async () => {
     state.rankingType = button.dataset.rank;
@@ -1018,13 +856,11 @@ function bindEvents() {
 
   $("refreshBtn").addEventListener("click", reloadAll);
   $("retryAllBtn").addEventListener("click", reloadAll);
-  els.builtinSearch.addEventListener("input", renderSafety);
 
   $("memberSearchForm").addEventListener("submit", async (event) => {
     event.preventDefault();
-    state.memberQuery = els.memberSearch.value.trim();
     try {
-      await loadMembers({ reset: true });
+      await loadMembers(1, els.memberSearch.value.trim());
     } catch (error) {
       showToast(error.message || "搜索成员失败", "error");
     }
@@ -1032,27 +868,27 @@ function bindEvents() {
 
   $("memberClearBtn").addEventListener("click", async () => {
     els.memberSearch.value = "";
-    state.memberQuery = "";
     try {
-      await loadMembers({ reset: true });
-      els.memberSearch.focus();
+      if (await loadMembers(1, "")) els.memberSearch.focus();
     } catch (error) {
       showToast(error.message || "成员资料读取失败", "error");
     }
   });
 
-  els.memberLoadMore.addEventListener("click", async () => {
-    setButtonBusy(els.memberLoadMore, true, "正在加载…", "加载更多成员");
+  async function changeMemberPage(delta) {
     try {
-      await loadMembers();
+      if (await loadMembers(state.memberPage + delta)) {
+        els.memberList.focus({ preventScroll: true });
+        els.memberList.scrollIntoView({ block: "start" });
+      }
     } catch (error) {
-      showToast(error.message || "加载更多成员失败", "error");
-    } finally {
-      setButtonBusy(els.memberLoadMore, false, "正在加载…", "加载更多成员");
+      showToast(error.message || "加载成员分页失败", "error");
     }
-  });
+  }
+  els.memberPrevPage.addEventListener("click", () => changeMemberPage(-1));
+  els.memberNextPage.addEventListener("click", () => changeMemberPage(1));
 
-  $("memberCancelBtn").addEventListener("click", () => els.memberDialog.close());
+  $("memberCancelBtn").addEventListener("click", () => closeDialog(els.memberDialog));
   els.memberDialog.addEventListener("close", () => {
     state.selectedMember = null;
     state.memberDialogTrigger?.focus();
@@ -1068,9 +904,14 @@ function bindEvents() {
       setButtonBusy(submitButton, true, "正在保存…", "保存修改");
       const result = await apiPost("checkin-members/update", payload);
       const index = state.members.findIndex((item) => item.user_id === result.member?.user_id);
-      if (index >= 0) state.members[index] = result.member;
-      renderMembers();
-      els.memberDialog.close();
+      if (index >= 0) {
+        state.members[index] = result.member;
+        renderMembers();
+        state.memberDialogTrigger = els.memberList.querySelector(
+          `[data-edit-member="${CSS.escape(result.member.user_id)}"]`,
+        );
+      }
+      await closeDialog(els.memberDialog);
       showToast("成员签到数值已更新");
     } catch (error) {
       els.memberFormError.textContent = error.message || "保存失败，请检查输入后重试。";
@@ -1080,104 +921,6 @@ function bindEvents() {
     }
   });
 
-  els.policyGroupScopeBtn?.addEventListener("click", () => requestPolicyScopeChange("group"));
-  els.policyPrivateScopeBtn?.addEventListener("click", () => requestPolicyScopeChange("private"));
-  els.policySearch?.addEventListener("input", () => {
-    const scope = state.policyScope;
-    setPolicyBucket(scope, { ...activePolicyBucket(), search: els.policySearch.value });
-    renderPolicyManager();
-  });
-  els.policyGeneralToggle?.addEventListener("change", () => {
-    const bucket = activePolicyBucket();
-    if (!bucket.draft) return;
-    setPolicyBucket(state.policyScope, {
-      ...bucket,
-      draft: { ...bucket.draft, general_only_enabled: els.policyGeneralToggle.checked },
-    });
-    renderPolicyManager();
-  });
-  els.policyBuiltinToggle?.addEventListener("change", () => {
-    const bucket = activePolicyBucket();
-    if (!bucket.draft) return;
-    setPolicyBucket(state.policyScope, {
-      ...bucket,
-      draft: { ...bucket.draft, builtin_terms_enabled: els.policyBuiltinToggle.checked },
-    });
-    renderPolicyManager();
-  });
-  const addPolicyList = (field, input, error) => { try { setPolicyBucket(state.policyScope, policyState.addPolicyListItem(activePolicyBucket(), field, input.value)); input.value = ""; error.textContent = ""; renderPolicyManager(); } catch (e) { error.textContent = e.message || "添加失败"; } };
-  els.policyCustomTermAddBtn?.addEventListener("click", () => addPolicyList("custom_terms", els.policyCustomTermInput, els.policyCustomTermError));
-  els.policyIllustIdAddBtn?.addEventListener("click", () => addPolicyList("blacklisted_illust_ids", els.policyIllustIdInput, els.policyIllustIdError));
-  document.querySelectorAll("[data-policy-field][data-policy-target]").forEach((button) => button.addEventListener("click", async () => {
-    try { await applyPolicyField(button.dataset.policyField, button.dataset.policyTarget); } catch (error) { showToast(error.message || "批量应用失败", "error"); }
-  }));
-  els.policyAddBtn?.addEventListener("click", () => {
-    els.policyAddInput.value = "";
-    els.policyAddError.textContent = "";
-    renderPolicyManager();
-    els.policyAddDialog.showModal();
-    els.policyAddInput.focus();
-  });
-  els.policyAddCancel?.addEventListener("click", () => els.policyAddDialog.close());
-  els.policyAddForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const id = els.policyAddInput.value.trim();
-    const definition = activePolicyDefinition();
-    const bucket = activePolicyBucket();
-    if (!id || bucket.saving) return;
-    if (bucket.records.some((record) => policyState.policyRecordId(state.policyScope, record) === id)) {
-      els.policyAddDialog.close();
-      await requestPolicySelection(id);
-      showToast(`该${definition.objectLabel}策略已存在`);
-      return;
-    }
-    try {
-      await addPolicy(id);
-      els.policyAddDialog.close();
-      showToast(`${definition.objectLabel}策略已添加`);
-    } catch (error) {
-      els.policyAddError.textContent = error.message || "添加失败";
-    }
-  });
-  els.policyEditorForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const definition = activePolicyDefinition();
-    try {
-      await savePolicy();
-      showToast(`${definition.objectLabel}策略已保存`);
-    } catch (error) {
-      els.policyError.textContent = error.message || "保存失败";
-    }
-  });
-  els.policyDeleteBtn?.addEventListener("click", async () => {
-    const definition = activePolicyDefinition();
-    try {
-      if (await deletePolicy()) showToast(`${definition.objectLabel}策略已删除`);
-    } catch (error) {
-      els.policyError.textContent = error.message || "删除失败";
-    }
-  });
-  $("termForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const input = $("termInput");
-    const submitButton = event.currentTarget.querySelector('button[type="submit"]');
-    const term = input.value.trim();
-    if (!term) return;
-    els.termError.textContent = "";
-    setButtonBusy(submitButton, true, "正在添加…", "添加屏蔽词");
-    try {
-      await apiPost("content-safety/terms/add", { term });
-      input.value = "";
-      showToast("自定义屏蔽词已成功添加");
-      await reloadSafety();
-    } catch (error) {
-      els.termError.textContent = error.message || "添加失败，请检查内容后重试。";
-      input.focus();
-      showToast(els.termError.textContent, "error");
-    } finally {
-      setButtonBusy(submitButton, false, "正在添加…", "添加屏蔽词");
-    }
-  });
 
   $("blacklistForm").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1187,9 +930,9 @@ function bindEvents() {
     els.blacklistError.textContent = "";
     setButtonBusy(submitButton, true, "正在加入…", "加入黑名单");
     try {
-      await apiPost("image-blacklist/add", { illust_id: illustId, reason });
+      const result = await apiPost("image-blacklist/add", { illust_id: illustId, reason });
       event.target.reset();
-      showToast("作品已成功加入黑名单");
+      showToast(result.warning || "作品已加入黑名单");
       await reloadBlacklist();
     } catch (error) {
       els.blacklistError.textContent = error.message || "加入失败，请检查作品 ID 后重试。";
@@ -1204,8 +947,8 @@ function bindEvents() {
     const button = $("exportBtn");
     setButtonBusy(button, true, "正在准备…", "下载备份 (.json)");
     try {
-      await bridge.download("checkin-export", {}, "checkin-backup.json");
-      showToast("签到备份已成功开始下载");
+      await bridge.download("data-export", {}, "get-px-data.json");
+      showToast("插件数据导出已开始下载");
     } catch (error) {
       showToast(error.message || "下载备份失败，请重试。", "error");
     } finally {
@@ -1213,6 +956,7 @@ function bindEvents() {
     }
   });
 
+  $("selectBackupBtn").addEventListener("click", () => els.importFile.click());
   els.importFile.addEventListener("change", () => {
     const file = els.importFile.files?.[0];
     const validationError = backupFileError(file);
@@ -1245,6 +989,8 @@ function bindEvents() {
         回滚文件为 ${result.rollback_file || "未知"}。`;
       els.importFile.value = "";
       showToast("签到备份已成功恢复！");
+      // 已在途的刷新可能读取了导入前的数据，结束后再读取恢复结果。
+      await reloadJob;
       await reloadAll();
     } catch (error) {
       els.importResult.textContent = `恢复失败：${error.message || "未知错误"}`;
@@ -1258,16 +1004,59 @@ function bindEvents() {
   els.refreshCacheBtn?.addEventListener("click", loadCacheStorage);
 }
 
+function moveTabIndicator() {
+  const active = document.querySelector('.nav-tabs .tab.active');
+  const indicator = document.querySelector('.tab-indicator');
+  if (!active || !indicator) return;
+  indicator.style.width = `${active.offsetWidth}px`;
+  indicator.style.height = `${active.offsetHeight}px`;
+  indicator.style.transform = `translateX(${active.offsetLeft}px)`;
+}
+
+function followStickyHeights() {
+  const root = document.documentElement;
+  const shell = document.querySelector(".nav-shell");
+  const toolbar = document.querySelector(".config-actionbar");
+  const tabs = document.getElementById("navTabs");
+  const indicator = document.createElement("span");
+  indicator.className = "tab-indicator";
+  indicator.setAttribute("aria-hidden", "true");
+  tabs.prepend(indicator);
+  const tabObserver = new ResizeObserver(moveTabIndicator);
+  tabObserver.observe(tabs);
+  tabs.querySelectorAll('.tab').forEach(tab => tabObserver.observe(tab));
+  const observer = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.target.getBoundingClientRect().height;
+      if (!height) continue;
+      root.style.setProperty(
+        entry.target === shell ? "--shell-height" : "--config-toolbar-height",
+        `${height}px`,
+      );
+    }
+  });
+  observer.observe(shell);
+  observer.observe(toolbar);
+}
+
 async function start() {
+  followStickyHeights();
   if (!bridge) {
     showToast("AstrBot 页面桥接不可用，请在 AstrBot 内置环境中打开", "error");
     return;
   }
   await bridge.ready();
+  followHostTheme();
   bindEvents();
+  settingsPage = settingsModule.createSettingsPage({
+    bridge,
+    notify: showToast,
+    navigate: switchView,
+    confirm: ({ title, message, confirmLabel }) =>
+      confirmAction(title, message, confirmLabel),
+  });
   const initialView = location.hash.slice(1);
   switchView(initialView || "ranking");
-  loadFont();
   await reloadAll();
 }
 

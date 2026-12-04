@@ -81,9 +81,13 @@ class _TagCaptureHarness(SearchMixin):
         offset=0,
         aspect_ratio="",
         use_page_cursor=True,
+        feature="normal",
         policy=None,
+        request_state=None,
     ):
         self.captured_tags.append(tag)
+        if request_state is not None:
+            request_state.exhausted = True
         return [], 0, "pixiv:random"
 
 
@@ -93,6 +97,9 @@ class _Event:
 
     def get_group_id(self):
         return ""
+
+    def get_platform_name(self):
+        return "qq_official"
 
     def plain_result(self, text):
         return f"plain:{text}"
@@ -147,3 +154,21 @@ async def test_user_tag_whitespace_is_stripped() -> None:
     harness = _TagCaptureHarness()
     await _run_search(harness, tag="  原神  ")
     assert harness.captured_tags == ["原神"]
+
+
+@pytest.mark.asyncio
+async def test_image_tool_auto_mode_applies_default_random_tag(tmp_path) -> None:
+    from unittest.mock import AsyncMock, patch
+    from test_image_tools import setup_flow
+    from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
+    from astrbot_plugin_get_px.tools.service import ImageToolService
+
+    plugin, context, _ = await setup_flow(tmp_path, items=1)
+    plugin._fetch_source_candidates = AsyncMock(wraps=plugin._fetch_source_candidates)
+    with patch(
+        "astrbot_plugin_get_px.pixiv.execution.send_once",
+        AsyncMock(return_value=DeliveryStatus.CONFIRMED),
+    ):
+        summary = await ImageToolService(plugin).image(context, {})
+    assert summary["delivery"] == {"confirmed": 1}
+    assert plugin._fetch_source_candidates.await_args.args[1] == "男性向"

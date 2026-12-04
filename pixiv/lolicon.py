@@ -7,6 +7,8 @@ import aiohttp
 
 from astrbot.api import logger
 
+from .network import create_http_session, normalize_proxy_url
+
 
 LOG_PREFIX = "[GetPx]"
 DEFAULT_API_URL = "https://api.lolicon.app/setu/v2"
@@ -17,21 +19,24 @@ IMAGE_SIZES = ("original", "regular", "small", "thumb", "mini")
 class LoliconClient:
     """Small async client for the Lolicon setu API."""
 
-    api_url: str = DEFAULT_API_URL
     exclude_ai: bool = True
     request_timeout: float = 30.0
+    proxy_url: str = field(default="", repr=False)
     _session: aiohttp.ClientSession | None = field(default=None, repr=False)
     _closed: bool = field(default=False, repr=False)
 
+    def __post_init__(self) -> None:
+        self.proxy_url = normalize_proxy_url(self.proxy_url)
+
     @property
     def available(self) -> bool:
-        return bool(self.api_url.strip()) and not self._closed
+        return not self._closed
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if self._closed:
             raise RuntimeError("Lolicon 客户端已关闭")
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = create_http_session(self.proxy_url)
         return self._session
 
     async def fetch(
@@ -43,7 +48,7 @@ class LoliconClient:
         r18: int = 0,
     ) -> list[dict[str, Any]]:
         if not self.available:
-            raise RuntimeError("Lolicon API 未配置")
+            raise RuntimeError("Lolicon 客户端已关闭")
         if type(r18) is not int or r18 not in (0, 2):
             raise ValueError("r18 must be 0 or 2")
         params: list[tuple[str, str]] = [
@@ -52,14 +57,16 @@ class LoliconClient:
             ("excludeAI", "true" if self.exclude_ai else "false"),
         ]
         params.extend(("size", size) for size in IMAGE_SIZES)
-        if tag.strip():
-            params.append(("tag", tag.strip()))
+        terms = tag.split()
+        if len(terms) > 3:
+            raise ValueError("Lolicon AND 搜索最多支持三个条件，不能丢弃条件")
+        params.extend(("tag", term) for term in terms)
         if aspect_ratio:
             params.append(("aspectRatio", aspect_ratio))
 
         session = self._ensure_session()
         timeout = aiohttp.ClientTimeout(total=self.request_timeout)
-        async with session.get(self.api_url, params=params, timeout=timeout) as resp:
+        async with session.get(DEFAULT_API_URL, params=params, timeout=timeout) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"Lolicon API HTTP {resp.status}")
             payload = await resp.json(content_type=None)

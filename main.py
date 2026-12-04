@@ -1,13 +1,11 @@
 """AstrBot 插件 — 安全插画发图与签到
 
-通过标签搜索插画并发送图片，支持 Lolicon 主源、Pixiv 回退、内容安全过滤、多页作品、自然语言自动触发和签到。
+通过标签搜索插画并发送图片，支持 Lolicon/Pixiv 图片源优先级与自动回退、内容安全过滤、多页作品、模型原生取图和签到。
 
 搜索指令：
     /p [标签] [数量]           搜索并发送图片
-
-自动触发（需在配置中开启）：
-    来一份图                   发送 1 张随机图片
-    来三张初音ミク图             搜索标签「初音ミク」发送 3 张
+    /pd <作品ID或链接> [页码]  发送指定作品的单页
+    /pr <日|周|月> [数量]     按榜单顺序发送图片
 
 签到指令：
     /签到                      每日签到
@@ -33,18 +31,18 @@
 
 import asyncio
 from pathlib import Path
-import re
 import time
 import weakref
-from copy import deepcopy
 
-from astrbot.api.all import AstrBotConfig, Image, logger
+from astrbot.api import logger
+from astrbot.api.all import AstrBotConfig, Image
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.star.star_tools import StarTools
 from .checkin import CheckinStore, UnversionedCheckinDatabaseError
-from .group_safety import GroupSafetyService
+from .group_safety import SessionSafetyService
+from .tools.service import ImageToolService
 from .checkin.application import CheckinApplicationMixin
 from .checkin.artwork import CheckinArtworkMixin
 from .checkin.cache import CheckinCardCache
@@ -55,10 +53,12 @@ from .checkin.omnidraw_bridge import OmnidrawBridge
 from .checkin.shop import CheckinShopMixin
 from .pixiv import DeliveryMixin, FiltersMixin, SearchMixin
 from .pixiv.client import PixivClient
+from .pixiv.commands import PixivCommandMixin
 from .pixiv.constants import MAX_IMAGE_COUNT
 from .pixiv.downloader import ImageDownloader
 from .pixiv.index import ImageIndexStore
 from .pixiv.lolicon import LoliconClient
+from .pixiv.network import NetworkRouting, PROXY_ALL
 from .plugin_api import PluginWebApi
 
 # ──────────────────────────────────────────────────────────────────────
@@ -67,29 +67,14 @@ from .plugin_api import PluginWebApi
 
 LOG_PREFIX = "[GetPx]"
 PLUGIN_NAME = "astrbot_plugin_get_px"
-PLUGIN_VERSION = "v3.8.8"
+PLUGIN_VERSION = "v3.9.0"
 WEB_INTERNAL_ERROR_MESSAGE = "服务内部错误，请稍后重试"
 
-AUTO_TRIGGER_PATTERN = r"^/?(来\s*(.*?)(份|个|张|点))(.*?)(福利|色|瑟|涩|塞)?图$"
 CHECKIN_REGEX_PATTERN = r"^(?!/)签到$"
 CHECKIN_HELP_IMAGE = (
     Path(__file__).resolve().parent / "assets" / "checkin_help_v4.1.png"
 )
 
-
-CHINESE_NUMBER_MAP = {
-    "一": "1",
-    "二": "2",
-    "两": "2",
-    "三": "3",
-    "四": "4",
-    "五": "5",
-    "六": "6",
-    "七": "7",
-    "八": "8",
-    "九": "9",
-    "十": "10",
-}
 
 # ──────────────────────────────────────────────────────────────────────
 # 插件主类
@@ -101,6 +86,7 @@ class GetPxPlugin(
     CheckinCommandMixin,
     CheckinShopMixin,
     CheckinArtworkMixin,
+    PixivCommandMixin,
     SearchMixin,
     DeliveryMixin,
     FiltersMixin,
@@ -109,11 +95,13 @@ class GetPxPlugin(
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context, config)
         self.config = config
-        self.group_safety_service = GroupSafetyService(config, log_prefix=LOG_PREFIX)
+        self.safety_service = SessionSafetyService(config, log_prefix=LOG_PREFIX)
         self.client: PixivClient | None = None
         self.lolicon_client: LoliconClient | None = None
+        self.network_routing = self._network_config()
         self.downloader = ImageDownloader(
-            self._cfg_str("lolicon_image_proxy_origins", "")
+            self._cfg_str("lolicon_image_proxy_origins", ""),
+            proxy_url=self.network_routing.proxy_url,
         )
         self._last_request: dict[str, float] = {}
         self.data_dir: Path | None = None
@@ -126,10 +114,13 @@ class GetPxPlugin(
         )
         self.checkin_store: CheckinStore | None = None
         self.checkin_cache: CheckinCardCache | None = None
-        self.checkin_greeting = CheckinGreetingGenerator(context)
+        self.checkin_greeting = CheckinGreetingGenerator(
+            context, proxy_url=self.network_routing.proxy_url
+        )
         self.holiday_calendar: HolidayCalendar | None = None
         self._holiday_refresh_task: asyncio.Task | None = None
         self._termination_task: asyncio.Task[None] | None = None
+        self.image_tools: ImageToolService | None = None
         self._checkin_flow_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -142,14 +133,13 @@ class GetPxPlugin(
         """插件加载时初始化 Pixiv 客户端。"""
         data_dir = StarTools.get_data_dir(PLUGIN_NAME)
         self.data_dir = Path(data_dir)
-        self._migrate_grouped_config()
-        dedupe_days = self._migrate_dedupe_config()
+        self.downloader.temp_dir = self.data_dir / "temp"
+        self._cleanup_retired_transport_config()
         self._init_client()
         # SQLite DDL/迁移是同步操作，放入线程池避免阻塞事件循环
         self.image_index = await asyncio.to_thread(
             ImageIndexStore,
             data_dir,
-            retention_days=dedupe_days,
         )
         await self.image_index.cleanup_old_days(trigger="startup")
         checkin_database_existed = (self.data_dir / "checkin.sqlite3").exists()
@@ -168,26 +158,26 @@ class GetPxPlugin(
             f"{LOG_PREFIX} 签到数据库{database_action}: "
             f"version={PLUGIN_VERSION}, path={self.checkin_store._db_path}"
         )
-        policy_migration_succeeded = await self.group_safety_service.initialize(
-            self.checkin_store
+        await self.safety_service.initialize(
+            self.checkin_store, self.image_index, self.data_dir
         )
-        if policy_migration_succeeded:
-            try:
-                convergence = await asyncio.to_thread(
-                    self.checkin_store.converge_legacy_group_policy_schema
-                )
-                logger.info(
-                    f"{LOG_PREFIX} 会话策略数据库收敛完成: "
-                    f"from_version={convergence['from_version']} "
-                    f"to_version={convergence['to_version']} "
-                    f"backup_path={convergence['backup_path'] or '-'}"
-                )
-            except Exception as exc:
-                logger.error(
-                    f"{LOG_PREFIX} 会话策略数据库收敛失败，终止插件加载: "
-                    f"error_type={type(exc).__name__}"
-                )
-                raise
+        # 归档及新配置保存成功后，才收敛旧 schema3；不删除历史表。
+        try:
+            convergence = await asyncio.to_thread(
+                self.checkin_store.converge_legacy_group_policy_schema
+            )
+        except Exception as exc:
+            logger.error(
+                f"{LOG_PREFIX} 会话策略数据库收敛失败，终止插件加载: "
+                f"error_type={type(exc).__name__}"
+            )
+            raise
+        logger.info(
+            f"{LOG_PREFIX} 安全策略初始化完成: "
+            f"from_version={convergence['from_version']} "
+            f"to_version={convergence['to_version']} "
+            f"backup_file={Path(convergence['backup_path']).name if convergence['backup_path'] else '-'}"
+        )
         self.checkin_cache = CheckinCardCache(self.data_dir / "checkin_card_cache")
         self._omnidraw_hint_logged = False
         if self._cfg_bool("checkin_omnidraw_link_enabled", False):
@@ -198,11 +188,15 @@ class GetPxPlugin(
         self.holiday_calendar = HolidayCalendar(
             self.data_dir,
             plugin_version=PLUGIN_VERSION,
+            proxy_url=self.network_routing.proxy_url,
         )
+        await self.downloader.resume_cleanup()
         self._holiday_refresh_task = asyncio.create_task(
             self._refresh_holiday_calendar()
         )
         self.plugin_web_api.register()
+        self.image_tools = ImageToolService(self)
+        self.image_tools.register()
         logger.info(f"{LOG_PREFIX} 插件已加载: version={PLUGIN_VERSION}")
 
     async def _refresh_holiday_calendar(self) -> None:
@@ -220,29 +214,38 @@ class GetPxPlugin(
                 f"error_type={type(exc).__name__}"
             )
 
-    def _init_client(self):
-        """初始化 Lolicon 主源和可选的 Pixiv 回退客户端。"""
-        lolicon_url = self._cfg_str(
-            "lolicon_api_url", "https://api.lolicon.app/setu/v2"
+    def _network_config(self) -> NetworkRouting:
+        return NetworkRouting(
+            self._cfg_str("network_proxy_url"),
+            self._cfg_str("network_proxy_mode", PROXY_ALL),
         )
+
+    def _init_client(self):
+        """初始化固定地址的 Lolicon 和可选的 Pixiv 客户端。"""
+        routing = getattr(self, "network_routing", None)
+        if routing is None:
+            routing = self._network_config()
+            self.network_routing = routing
         if getattr(self, "lolicon_client", None) is None:
             self.lolicon_client = LoliconClient(
-                api_url=lolicon_url,
                 exclude_ai=self._cfg_bool("lolicon_exclude_ai", True),
+                proxy_url=routing.lolicon_proxy_url,
                 request_timeout=self._cfg_float(
                     "request_timeout", 30.0, 5.0, 120.0
                 ),
             )
         token = self._cfg_str("pixiv_refresh_token")
         if not token:
-            logger.info(f"{LOG_PREFIX} 未配置 Pixiv refresh_token，仅使用 Lolicon 主源")
+            logger.info(f"{LOG_PREFIX} 图片源初始化完成: available_sources=lolicon reason=no_pixiv_token")
             return
 
-        self.client = PixivClient(
-            refresh_token=token,
-            request_timeout=self._cfg_float("request_timeout", 30.0, 5.0, 120.0),
-        )
-        logger.info(f"{LOG_PREFIX} Lolicon 主源和 Pixiv 回退客户端已初始化")
+        if getattr(self, "client", None) is None:
+            self.client = PixivClient(
+                refresh_token=token,
+                proxy_url=routing.proxy_url,
+                request_timeout=self._cfg_float("request_timeout", 30.0, 5.0, 120.0),
+            )
+        logger.info(f"{LOG_PREFIX} 图片源初始化完成: available_sources=lolicon,pixiv")
 
     def _web_api(self) -> PluginWebApi:
         service = getattr(self, "plugin_web_api", None)
@@ -295,6 +298,10 @@ class GetPxPlugin(
 
     async def _terminate_resources(self) -> None:
         """执行一次插件资源清理。"""
+        image_tools = getattr(self, "image_tools", None)
+        if image_tools is not None:
+            await image_tools.close()
+            self.image_tools = None
         plugin_web_api = getattr(self, "plugin_web_api", None)
         if plugin_web_api is not None:
             plugin_web_api.unregister()
@@ -359,27 +366,20 @@ class GetPxPlugin(
     @filter.command("p")
     async def cmd_p(self, event: AstrMessageEvent, query: GreedyStr = GreedyStr):
         """搜索并发送图片。参数: [标签] [数量]"""
-        if not self._ensure_client_or_error(event):
-            yield event.plain_result(
-                "⚠️ 图片源暂不可用，请配置 Lolicon API，或填写 pixiv_refresh_token 作为回退"
-            )
-            return
-        event.stop_event()
-        # 框架无参时传入空字符串；直接调用时则会保留默认哨兵。
-        raw_query = "" if query is GreedyStr else str(query or "")
-        tag, count = self._split_tag_and_count(raw_query)
-        async for result in self._handle_search(event, tag=tag, count_str=count):
+        async for result in self._handle_pixiv_command(event, "auto", query):
             yield result
 
-    @staticmethod
-    def _split_tag_and_count(query: str) -> tuple[str, str]:
-        """把 GreedyStr 参数拆成标签与尾部数量；纯数字视为随机发图数量。"""
-        tokens = query.split()
-        if not tokens:
-            return "", ""
-        if tokens[-1].isdigit():
-            return " ".join(tokens[:-1]), tokens[-1]
-        return " ".join(tokens), ""
+    @filter.command("pd")
+    async def cmd_pd(self, event: AstrMessageEvent, query: GreedyStr = GreedyStr):
+        """下载并发送指定作品单页。参数: <作品ID或标准链接> [页码]"""
+        async for result in self._handle_pixiv_command(event, "artwork", query):
+            yield result
+
+    @filter.command("pr")
+    async def cmd_pr(self, event: AstrMessageEvent, query: GreedyStr = GreedyStr):
+        """按 Pixiv 榜单顺序发图。参数: <日|周|月> [数量]"""
+        async for result in self._handle_pixiv_command(event, "ranking", query):
+            yield result
 
     # ──────────────────────────────────────────────────────────────
     # 签到指令
@@ -631,46 +631,6 @@ class GetPxPlugin(
             await self._handle_checkin_event_admin(event, "删除", event_id, "", "")
         )
 
-    @filter.regex(AUTO_TRIGGER_PATTERN)
-    async def auto_trigger(self, event: AstrMessageEvent):
-        """自然语言自动触发发图。"""
-        if not self._cfg_bool("auto_trigger_enabled", False):
-            return
-        if not self._ensure_client_or_error(event):
-            return
-
-        message = event.get_message_str().strip()
-        match = re.match(AUTO_TRIGGER_PATTERN, message)
-        if not match:
-            return
-
-        event.stop_event()
-
-        count_part = match.group(2).strip() if match.group(2) else ""
-        tag_part = (match.group(4) or "").strip()
-
-        # 解析数量：中文数字、阿拉伯数字
-        count_str = ""
-        raw = count_part if count_part else "1"
-        if raw.isdigit():
-            count_str = raw
-        else:
-            for cn_digit, arabic in CHINESE_NUMBER_MAP.items():
-                if raw == cn_digit:
-                    count_str = arabic
-                    break
-            if not count_str:
-                count_str = "1"
-
-        logger.info(
-            f"{LOG_PREFIX} 自然语言触发: count={count_str} "
-            f"tag_configured={'yes' if tag_part else 'no'}"
-        )
-        async for result in self._handle_search(
-            event, tag=tag_part, count_str=count_str
-        ):
-            yield result
-
     # ──────────────────────────────────────────────────────────────
     # 工具方法
     # ──────────────────────────────────────────────────────────────
@@ -708,8 +668,7 @@ class GetPxPlugin(
 
     # ──────────────────────────────────────────────────────────────
     # 配置读取（带类型校验）
-    # ponytail: schema 改 object 分组后存盘为嵌套，_cfg_get 先遍历分组取值、
-    # 找不到再回退扁平 key（兼容旧扁平配置 / 测试用的扁平 dict）。
+    # 正式配置按六个分组加载；读取层保留简单 dict 支持，不承担旧配置迁移。
     # ──────────────────────────────────────────────────────────────
 
     _CONFIG_GROUP_KEYS = (
@@ -720,51 +679,6 @@ class GetPxPlugin(
         "checkin_shop",
         "runtime",
     )
-
-    # 扁平 key -> 分组。用于把旧扁平配置迁移到 object 嵌套结构，
-    # 让 WebUI 配置页能读到用户已配的值（WebUI 按 schema 结构读，不走 _cfg_get 兑底）。
-    _CONFIG_KEY_TO_GROUP = {
-        "pixiv_refresh_token": "pixiv_source",
-        "lolicon_api_url": "pixiv_source",
-        "lolicon_exclude_ai": "pixiv_source",
-        "lolicon_image_proxy_origins": "pixiv_source",
-        "max_count": "pixiv_source",
-        "p_coin_cost": "pixiv_source",
-        "image_quality": "pixiv_source",
-        "auto_downgrade_original_mb": "pixiv_source",
-        "forward_threshold": "pixiv_source",
-        "auto_trigger_enabled": "pixiv_source",
-        "filter_manga": "content_dedupe",
-        "dedupe_days": "content_dedupe",
-        "dedupe_ttl_hours": "content_dedupe",
-        "dedupe_days_migrated": "content_dedupe",
-        "group_content_safety_policies": "content_dedupe",
-        "private_content_safety_policies": "content_dedupe",
-        "group_content_safety_policies_migrated": "content_dedupe",
-        "checkin_omnidraw_link_enabled": "checkin_omnidraw",
-        "checkin_omnidraw_quota_cost": "checkin_omnidraw",
-        "checkin_omnidraw_quota_default": "checkin_omnidraw",
-        "checkin_omnidraw_quota_daily_max": "checkin_omnidraw",
-        "checkin_enabled": "checkin_basic",
-        "checkin_bot_name": "checkin_basic",
-        "checkin_card_quality_tier": "checkin_basic",
-        "checkin_avatar_enabled": "checkin_basic",
-        "checkin_greeting_mode": "checkin_basic",
-        "checkin_hitokoto_categories": "checkin_basic",
-        "checkin_ai_greeting_provider_id": "checkin_basic",
-        "checkin_ai_greeting_prompt": "checkin_basic",
-        "checkin_ai_greeting_timeout": "checkin_basic",
-        "checkin_hitokoto_timeout": "checkin_basic",
-        "checkin_background_mode": "checkin_basic",
-        "checkin_background_tag": "checkin_basic",
-        "checkin_custom_background": "checkin_basic",
-        "checkin_background_refresh_cost": "checkin_shop",
-        "checkin_theme_cost": "checkin_shop",
-        "request_timeout": "runtime",
-        "rate_limit_seconds": "runtime",
-        "webui_font_source": "runtime",
-        "_grouped_config_migrated": "runtime",
-    }
 
     def _cfg_get(self, key: str, default=None):
         config = getattr(self, "config", None)
@@ -808,168 +722,28 @@ class GetPxPlugin(
         except Exception:
             return False
 
-    def _cfg_set(self, key: str, value) -> None:
+    def _cleanup_retired_transport_config(self) -> None:
+        """清理已停用的传输开关；旧扁平配置迁移已结束。"""
         config = getattr(self, "config", None)
         if config is None:
             return
-        for group_key in self._CONFIG_GROUP_KEYS:
+        # 旧传输开关统一迁移到自动策略，保留保存失败时的原值供下次重试。
+        retired_key = "onebot_image_transport"
+        containers = [config]
+        if isinstance(config.get("pixiv_source"), dict):
+            containers.append(config["pixiv_source"])
+        removed = [(container, container.pop(retired_key))
+                   for container in containers if retired_key in container]
+        if removed:
             try:
-                group = config.get(group_key)
-            except Exception:
-                group = None
-            if isinstance(group, dict) and key in group:
-                group[key] = value
-                return
-        config[key] = value
-
-    def _migrate_grouped_config(self) -> None:
-        """把旧扁平配置值搬到 object 分组嵌套结构，避免 WebUI 配置页显示为空。
-
-        WebUI 按 schema 结构读 config[组][键]，旧扁平值不在组里会被显示为默认值，
-        保存后还可能被 AstrBot 当成“schema 不存在”的键清理掉。这里把扁平值搬进
-        对应组，留 _grouped_config_migrated 标志避免重复搬。"""
-        config = getattr(self, "config", None)
-        if config is None:
-            return
-        policy_keys = {"group_content_safety_policies",
-                       "private_content_safety_policies",
-                       "group_content_safety_policies_migrated"}
-        if self._cfg_bool("_grouped_config_migrated", False):
-            # Repair old invisible policy templates transactionally. AstrBot may
-            # pre-materialize schema defaults, or omit the three keys entirely.
-            group_present = isinstance(config.get("content_dedupe"), dict)
-            group = config.get("content_dedupe") if group_present else None
-            nested_snapshot = {}
-            if group_present:
-                for key in policy_keys:
-                    present = key in group
-                    value = group.get(key)
-                    nested_snapshot[key] = (present, value, deepcopy(value))
-            runtime = config.get("runtime")
-            runtime_marker_present = isinstance(runtime, dict) and "_grouped_config_migrated" in runtime
-            runtime_marker = (runtime.get("_grouped_config_migrated") if runtime_marker_present else None)
-            tracked = (*policy_keys, "_grouped_config_migrated")
-            root_snapshot = {
-                key: (key in config, config.get(key), deepcopy(config.get(key)))
-                for key in tracked
-            }
-            moved = []
-            try:
-                if not group_present:
-                    group = {}
-                    config["content_dedupe"] = group
-                for key in policy_keys:
-                    legacy = config.get(key)
-                    nested = group.get(key)
-                    if key == "group_content_safety_policies_migrated":
-                        if bool(legacy) and not bool(nested):
-                            group[key] = True
-                            moved.append(key)
-                    elif (not nested and isinstance(legacy, list) and
-                          any(isinstance(item, dict) and item.get("__template_key")
-                              for item in legacy)):
-                        group[key] = deepcopy(legacy)
-                        moved.append(key)
-                if moved:
-                    saver = getattr(config, "save_config", None)
-                    if not callable(saver):
-                        raise RuntimeError("config.save_config is required")
+                saver = getattr(config, "save_config", None)
+                if callable(saver):
                     saver()
+                logger.info(f"{LOG_PREFIX} 图片传输配置迁移完成: transport=auto removed_count={len(removed)}")
             except Exception as exc:
-                if group_present:
-                    for key, (present, value, value_copy) in nested_snapshot.items():
-                        if present:
-                            current = group.get(key)
-                            if isinstance(value, list):
-                                value[:] = deepcopy(value_copy)
-                                group[key] = value
-                            else:
-                                group[key] = deepcopy(value_copy)
-                        else:
-                            group.pop(key, None)
-                else:
-                    config.pop("content_dedupe", None)
-                if isinstance(runtime, dict):
-                    if runtime_marker_present:
-                        runtime["_grouped_config_migrated"] = runtime_marker
-                    else:
-                        runtime.pop("_grouped_config_migrated", None)
-                for key, (present, value, value_copy) in root_snapshot.items():
-                    if present:
-                        current = config.get(key)
-                        if isinstance(current, list) and isinstance(value, list):
-                            current[:] = deepcopy(value_copy)
-                            config[key] = current
-                        else:
-                            config[key] = deepcopy(value_copy)
-                    else:
-                        config.pop(key, None)
-                logger.warning(f"{LOG_PREFIX} 会话策略兼容迁移保存失败: error_type={type(exc).__name__}")
-            return
-        moved = []
-        for key, group_key in self._CONFIG_KEY_TO_GROUP.items():
-            if key == "_grouped_config_migrated":
-                continue
-            try:
-                flat_val = config.get(key, None)
-            except Exception:
-                flat_val = None
-            if flat_val is None:
-                continue
-            group = config.get(group_key)
-            if not isinstance(group, dict):
-                group = {}
-                config[group_key] = group
-            # 策略模板同时有 invisible 扁平兼容键；仅在嵌套值为空时
-            # 迁移非空旧值，避免框架默认的 [] 覆盖现有分组策略。
-            if key in policy_keys:
-                if group.get(key) and not flat_val:
-                    continue
-            group[key] = flat_val
-            moved.append(key)
-        self._cfg_set("_grouped_config_migrated", True)
-        save_config = getattr(config, "save_config", None)
-        persisted = False
-        if callable(save_config):
-            try:
-                save_config()
-                persisted = True
-            except Exception as exc:
-                logger.warning(
-                    f"{LOG_PREFIX} 分组配置迁移保存失败: "
-                    f"error_type={type(exc).__name__}"
-                )
-        logger.info(
-            f"{LOG_PREFIX} 已迁移扁平配置到分组: "
-            f"count={len(moved)} persisted={persisted}"
-        )
-
-    def _migrate_dedupe_config(self) -> int:
-        config = getattr(self, "config", None)
-        if config is None:
-            return 1
-        if not self._cfg_bool("dedupe_days_migrated", False):
-            legacy_value = self._cfg_float("dedupe_ttl_hours", 24.0, 0.0, 24.0)
-            self._cfg_set("dedupe_days", 0 if legacy_value <= 0 else 1)
-            self._cfg_set("dedupe_days_migrated", True)
-            persisted = False
-            save_config = getattr(config, "save_config", None)
-            if callable(save_config):
-                try:
-                    save_config()
-                    persisted = True
-                except Exception as exc:
-                    logger.warning(
-                        f"{LOG_PREFIX} 保存去重配置迁移结果失败: "
-                        f"error_type={type(exc).__name__}"
-                    )
-            logger.info(
-                f"{LOG_PREFIX} 已迁移旧去重配置: "
-                f"dedupe_ttl_hours={legacy_value:g} -> "
-                f"dedupe_days={self._cfg_int('dedupe_days', 1, 0, 7)}, "
-                f"persisted={persisted}"
-            )
-        return self._cfg_int("dedupe_days", 1, 0, 7)
+                for container, value in removed:
+                    container[retired_key] = value
+                logger.warning(f"{LOG_PREFIX} 图片传输配置迁移保存失败: error_type={type(exc).__name__}")
 
     def _cfg_str(self, key: str, default: str = "") -> str:
         val = self._cfg_get(key, default)
