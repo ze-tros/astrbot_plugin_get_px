@@ -311,5 +311,48 @@ async def test_pixiv_fallback_to_lolicon_keeps_safety_and_aspect_params():
     })]
 
 
+@pytest.mark.asyncio
+async def test_lolicon_all_sent_falls_back_to_pixiv(tmp_path):
+    """首选 Lolicon 时，若本批候选已全部发送过（去重），自动进入 Pixiv 取图。"""
+    from unittest.mock import patch
+    from astrbot_plugin_get_px.main import GetPxPlugin
+    from astrbot_plugin_get_px.pixiv.client import PixivPage
+    from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
+    from astrbot_plugin_get_px.pixiv.index import ImageIndexStore
+    from test_pixiv_commands import command_flow, collect
+    from test_p_coin_cost import _illust
+
+    plugin, event, _ = await command_flow(tmp_path)
+    plugin.config["preferred_image_source"] = "Lolicon"
+    plugin.config["random_tag"] = ""
+    plugin._fetch_source_candidates = SearchMixin._fetch_source_candidates.__get__(plugin)
+    plugin.image_index = ImageIndexStore(tmp_path)
+    scope = plugin._event_scope(event)
+    await plugin.image_index.record_usage(
+        scope=scope, source_key="lolicon:random", illust_id="101", feature="normal"
+    )
+    plugin.lolicon_client = SimpleNamespace(
+        available=True,
+        random=AsyncMock(return_value=[_illust(101)]),
+        search=AsyncMock(return_value=[_illust(101)]),
+    )
+    plugin.client.query_page = AsyncMock(return_value=PixivPage([_illust(202)]))
+    try:
+        with patch(
+            "astrbot_plugin_get_px.pixiv.execution.send_once",
+            AsyncMock(return_value=DeliveryStatus.CONFIRMED),
+        ) as sender:
+            replies = await collect(plugin, event, GetPxPlugin.cmd_p, "")
+        assert replies == []
+        plugin.lolicon_client.random.assert_awaited_once()
+        plugin.client.query_page.assert_awaited_once()
+        assert [
+            c.args[0]["id"] for c in plugin.downloader.download_for_send.await_args_list
+        ] == ["202"]
+        sender.assert_awaited_once()
+    finally:
+        plugin.image_index.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -353,6 +353,16 @@ class SearchExecution:
                         and self.candidate_stream.exhausted
                     ) or (self.candidate_stream is None and self.source_request.exhausted):
                         break
+                    if (
+                        self.candidate_stream is None
+                        and self.source_request.source == "lolicon"
+                        and getattr(self.plugin, "client", None) is not None
+                    ):
+                        # Lolicon 无可用图（或本批已全部发过/过滤）时，切入 Pixiv 源继续取图。
+                        self.source_request.source = "pixiv"
+                        self.source_request.next_params = None
+                        self.source_request.exhausted = False
+                        self.transient_offset = 0
                     try:
                         fetch = (
                             self._fetch_batch()
