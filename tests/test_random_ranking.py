@@ -153,9 +153,9 @@ async def test_other_tag_still_uses_popular_search() -> None:
 
 
 @pytest.mark.asyncio
-async def test_empty_tag_still_uses_recommended() -> None:
+async def test_empty_tag_with_blank_random_tag_uses_recommended() -> None:
     client = _RankingClient()
-    harness = _FetchHarness(client)
+    harness = _FetchHarness(client, config={"random_tag": ""})
     _, _, source_key = await _fetch(harness, "")
     query, _ = client.calls[0]
     assert query.mode == "recommended"

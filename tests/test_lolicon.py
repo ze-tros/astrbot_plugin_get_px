@@ -141,7 +141,11 @@ class _SourceHarness(SearchMixin):
         self.image_index = None
 
     def _cfg_str(self, key, default=""):
-        return self.preferred if key == "preferred_image_source" else default
+        if key == "preferred_image_source":
+            return self.preferred
+        if key == "random_tag":
+            return ""
+        return default
 
     def _cfg_int(self, key, default, lo, hi):
         return 0 if key == "search_recent_days" else default

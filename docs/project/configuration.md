@@ -14,7 +14,7 @@
 | `preferred_image_source` | `enum` | `Lolicon` | 下拉选择 `Lolicon` / `Pixiv`；首选请求失败或无结果时尝试另一源 |
 | `lolicon_exclude_ai` | `bool` | `true` | 仅向 Lolicon API 传递 excludeAI=true/false；是否允许混合 R18 由当前会话安全分组的 allow_r18 决定，未分组默认关闭 |
 | `lolicon_image_proxy_origins` | `text` | 空 | 每行一个 http(s) origin，最多 5 个按序尝试；仅改写允许列表内 Pixiv 图片主机 |
-| `random_tag` | `string` | `男性向` | 无标签取图时默认改用的搜索标签；Pixiv 侧「男性向」映射官方月榜 / R18 周榜；留空恢复纯随机 |
+| `random_tag` | `string` | `男性向` | 无标签取图时仅 Pixiv 侧改用的默认标签（Lolicon 仍纯随机）；Pixiv 侧「男性向」映射官方月榜 / R18 周榜；留空恢复 Pixiv 推荐 |
 | `search_recent_days` | `int` | `1095` | Pixiv 带标签搜索最近 N 天并按收藏倒序，无结果自动放宽至 3 倍直至不限，范围 0–3650；0=不限 |
 | `max_count` | `int` | `5` | 单次指令或同条模型消息累计发图上限，范围 1–20；普通模型取图省略 count 时取 1 张，指定作品按目标数执行，默认值不覆盖已保存的配置 |
 | `p_coin_cost` | `int` | `20` | 命令和模型工具共用的每张金币，范围 0–200；签到关闭或单价为0时免费；收费时正常返回与发送超时均扣费，下载／构建失败及其他发送异常不扣费 |

@@ -122,7 +122,12 @@ class SearchMixin:
             fallback_allowed = source_index + 1 < len(sources)
             source_key = self._source_key(tag, source)
             if source == "pixiv":
-                use_random_ranking = tag == DEFAULT_RANDOM_TAG
+                pixiv_tag = tag.strip()
+                if not pixiv_tag and feature == "normal":
+                    pixiv_tag = self._cfg_str(
+                        "random_tag", DEFAULT_RANDOM_TAG
+                    ).strip()
+                use_random_ranking = pixiv_tag == DEFAULT_RANDOM_TAG
                 if use_random_ranking:
                     ranking_mode = (
                         PIXIV_RANDOM_RANKING_MODE
@@ -132,7 +137,9 @@ class SearchMixin:
                     source_key = f"pixiv:ranking:{ranking_mode}"
                 else:
                     source_key = (
-                        self._source_key(tag, "pixiv") if tag else "pixiv:recommended"
+                        self._source_key(pixiv_tag, "pixiv")
+                        if pixiv_tag
+                        else "pixiv:recommended"
                     )
             client = getattr(self, "lolicon_client" if source == "lolicon" else "client", None)
             if client is None or (source == "lolicon" and not client.available):
@@ -169,8 +176,8 @@ class SearchMixin:
                                     await client.ranking(ranking_mode, offset=page_offset)
                                 )
                             return page_res, "ranking"
-                        if tag:
-                            return await self._query_pixiv_tag_page(client, tag, cont), "search"
+                        if pixiv_tag:
+                            return await self._query_pixiv_tag_page(client, pixiv_tag, cont), "search"
                         if hasattr(client, "query_page"):
                             page_res = await client.query_page(
                                 ArtworkQuery(mode="recommended"), cont

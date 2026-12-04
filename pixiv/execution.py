@@ -11,7 +11,7 @@ from astrbot.api import logger
 from astrbot.api.all import Image, Plain
 from astrbot.api.message_components import Node, Nodes
 
-from .constants import AIOCQHTTP_PLATFORM, DEFAULT_RANDOM_TAG, MAX_IMAGE_COUNT
+from .constants import AIOCQHTTP_PLATFORM, MAX_IMAGE_COUNT
 from .delivery import (
     DeliveryNotSubmitted,
     DeliveryStatus,
@@ -186,15 +186,7 @@ class SearchExecution:
                     self.result.message = balance_error
                     return False
         try:
-            self.user_tag = (self.tag or "").strip()
-            self.default_tag = ""
-            if self.candidate_stream is None:
-                self.default_tag = self.plugin._cfg_str(
-                    "random_tag", DEFAULT_RANDOM_TAG
-                ).strip()
-                self.tag = self.user_tag or self.default_tag
-            else:
-                self.tag = self.user_tag
+            self.tag = (self.tag or "").strip()
             self.policy = await self.plugin._content_safety_policy(self.event)
             if self.tag and await self.plugin._blocked_query_term(
                 self.tag, self.policy
@@ -246,9 +238,7 @@ class SearchExecution:
         )
         logger.info(
             f"{LOG_PREFIX}"
-            f" 搜索候选获取完成: tag_configured={('yes' if self.user_tag else 'no')}"
-            f" random_tag_applied={('yes' if self.candidate_stream is None and not self.user_tag and self.default_tag else 'no')}"
-            f" effective_tag={self.tag or '-'}"
+            f" 搜索候选获取完成: tag_configured={('yes' if self.tag else 'no')}"
             f" source={_search_source_label(self.source_key)}"
             f" requested_count={self.result.requested_count}"
             f" effective_count={self.count}"

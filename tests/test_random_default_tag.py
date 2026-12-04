@@ -1,24 +1,28 @@
-"""无标签请求套用 random_tag 默认搜索标签的回归测试。"""
+"""无标签请求仅 Pixiv 侧套用 random_tag 默认搜索标签（Lolicon 保持无标签纯随机）。"""
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from astrbot_plugin_get_px.pixiv.client import PixivPage
+from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
+from astrbot_plugin_get_px.pixiv.safety import ContentSafetyPolicy
 from astrbot_plugin_get_px.pixiv.search import SearchMixin
 
 
-class _TagCaptureHarness(SearchMixin):
-    """轻量桩：只记录 _fetch_source_candidates 收到的 tag，取空结果快速短路。"""
-
-    def __init__(self, config=None):
-        self.config = dict(config or {})
+class _DualSourceHarness(SearchMixin):
+    def __init__(self, *, lolicon=None, pixiv=None, config=None):
+        self.lolicon_client = lolicon
+        self.client = pixiv
         self.image_index = None
         self.checkin_store = None
         self.downloader = None
-        self.captured_tags = []
+        self.config = dict(config or {})
 
     def _cfg_int(self, key, default, lo, hi):
         try:
@@ -47,8 +51,6 @@ class _TagCaptureHarness(SearchMixin):
         return 0
 
     async def _content_safety_policy(self, event):
-        from astrbot_plugin_get_px.pixiv.safety import ContentSafetyPolicy
-
         return ContentSafetyPolicy()
 
     async def _blocked_query_term(self, query, policy=None):
@@ -61,34 +63,12 @@ class _TagCaptureHarness(SearchMixin):
         return illusts
 
     async def _pick_illusts(
-        self,
-        event,
-        illusts,
-        pick_count,
-        *,
-        source_key,
-        dedupe_enabled=True,
-        raw_count=0,
+        self, event, illusts, pick_count, *, source_key, dedupe_enabled=True, raw_count=0, **kwargs
     ):
         return illusts[:pick_count]
 
-    async def _fetch_source_candidates(
-        self,
-        event,
-        tag,
-        *,
-        count=20,
-        offset=0,
-        aspect_ratio="",
-        use_page_cursor=True,
-        feature="normal",
-        policy=None,
-        request_state=None,
-    ):
-        self.captured_tags.append(tag)
-        if request_state is not None:
-            request_state.exhausted = True
-        return [], 0, "pixiv:random"
+    def _init_client(self):
+        pass
 
 
 class _Event:
@@ -105,70 +85,125 @@ class _Event:
         return f"plain:{text}"
 
 
-async def _run_search(harness, tag=""):
-    event = _Event()
+@pytest.mark.asyncio
+async def test_untagged_lolicon_uses_pure_random_while_pixiv_uses_random_tag() -> None:
+    lolicon = SimpleNamespace(
+        available=True,
+        random=AsyncMock(return_value=[]),
+        search=AsyncMock(return_value=[]),
+    )
+    pixiv = SimpleNamespace(
+        query_page=AsyncMock(return_value=PixivPage([{"id": "1"}]))
+    )
+    harness = _DualSourceHarness(
+        lolicon=lolicon, pixiv=pixiv, config={"preferred_image_source": "Lolicon"}
+    )
+    illusts, _, source_key = await harness._fetch_source_candidates(_Event(), "")
+    lolicon.random.assert_awaited_once()
+    lolicon.search.assert_not_awaited()
+    assert illusts == [{"id": "1"}]
+    assert source_key == "pixiv:ranking:month"
+    query = pixiv.query_page.await_args.args[0]
+    assert query.mode == "ranking" and query.ranking_mode == "month"
+
+
+@pytest.mark.asyncio
+async def test_blank_tag_treats_as_untagged_for_both_sources() -> None:
+    lolicon = SimpleNamespace(
+        available=True,
+        random=AsyncMock(return_value=[]),
+        search=AsyncMock(return_value=[]),
+    )
+    pixiv = SimpleNamespace(
+        query_page=AsyncMock(return_value=PixivPage([{"id": "2"}]))
+    )
+    harness = _DualSourceHarness(
+        lolicon=lolicon, pixiv=pixiv, config={"preferred_image_source": "Lolicon"}
+    )
     results = [
-        result async for result in harness._handle_search(event, tag=tag, count_str="")
+        item async for item in harness._handle_search(_Event(), tag="   ", count_str="1")
     ]
-    return results
+    assert len(results) == 1  # downloader is None -> no images downloaded, but fetch ran
+    lolicon.random.assert_awaited_once()
+    lolicon.search.assert_not_awaited()
+    assert pixiv.query_page.await_args.args[0].mode == "ranking"
 
 
 @pytest.mark.asyncio
-async def test_empty_tag_uses_default_random_tag() -> None:
-    harness = _TagCaptureHarness()
-    await _run_search(harness)
-    assert harness.captured_tags == ["男性向"]
+async def test_user_tag_is_passed_to_both_sources() -> None:
+    lolicon = SimpleNamespace(
+        available=True,
+        random=AsyncMock(return_value=[]),
+        search=AsyncMock(return_value=[{"id": "10"}]),
+    )
+    harness = _DualSourceHarness(
+        lolicon=lolicon, config={"preferred_image_source": "Lolicon"}
+    )
+    illusts, _, source_key = await harness._fetch_source_candidates(_Event(), "  原神  ".strip())
+    lolicon.search.assert_awaited_once()
+    assert lolicon.search.await_args.args[0] == "原神"
+    assert illusts == [{"id": "10"}]
+    assert source_key == "lolicon:search:原神"
 
 
 @pytest.mark.asyncio
-async def test_blank_tag_is_treated_as_empty() -> None:
-    harness = _TagCaptureHarness()
-    await _run_search(harness, tag="   ")
-    assert harness.captured_tags == ["男性向"]
+async def test_custom_random_tag_applies_only_to_pixiv() -> None:
+    lolicon = SimpleNamespace(
+        available=True,
+        random=AsyncMock(return_value=[]),
+        search=AsyncMock(return_value=[]),
+    )
+    pixiv = SimpleNamespace(
+        query_page=AsyncMock(return_value=PixivPage([{"id": "3"}]))
+    )
+    harness = _DualSourceHarness(
+        lolicon=lolicon,
+        pixiv=pixiv,
+        config={"preferred_image_source": "Lolicon", "random_tag": "百合"},
+    )
+    _, _, source_key = await harness._fetch_source_candidates(_Event(), "")
+    lolicon.random.assert_awaited_once()
+    lolicon.search.assert_not_awaited()
+    assert source_key == "pixiv:search:百合"
+    assert pixiv.query_page.await_args.args[0].tag == "百合"
 
 
 @pytest.mark.asyncio
-async def test_user_tag_is_never_overridden() -> None:
-    harness = _TagCaptureHarness()
-    await _run_search(harness, tag="原神")
-    assert harness.captured_tags == ["原神"]
+async def test_blank_random_tag_restores_pixiv_recommended() -> None:
+    pixiv = SimpleNamespace(
+        query_page=AsyncMock(return_value=PixivPage([{"id": "4"}]))
+    )
+    harness = _DualSourceHarness(
+        pixiv=pixiv,
+        config={"preferred_image_source": "Pixiv", "random_tag": ""},
+    )
+    _, _, source_key = await harness._fetch_source_candidates(_Event(), "")
+    assert source_key == "pixiv:recommended"
+    assert pixiv.query_page.await_args.args[0].mode == "recommended"
 
 
 @pytest.mark.asyncio
-async def test_random_tag_config_override() -> None:
-    harness = _TagCaptureHarness(config={"random_tag": "百合"})
-    await _run_search(harness)
-    assert harness.captured_tags == ["百合"]
-
-
-@pytest.mark.asyncio
-async def test_blank_random_tag_restores_pure_random() -> None:
-    """random_tag 显式留空表示恢复无标签纯随机，不得回退到内置默认值。"""
-    harness = _TagCaptureHarness(config={"random_tag": ""})
-    await _run_search(harness)
-    assert harness.captured_tags == [""]
-
-
-@pytest.mark.asyncio
-async def test_user_tag_whitespace_is_stripped() -> None:
-    harness = _TagCaptureHarness()
-    await _run_search(harness, tag="  原神  ")
-    assert harness.captured_tags == ["原神"]
-
-
-@pytest.mark.asyncio
-async def test_image_tool_auto_mode_applies_default_random_tag(tmp_path) -> None:
-    from unittest.mock import AsyncMock, patch
+async def test_image_tool_auto_mode_keeps_lolicon_random_and_pixiv_ranking(tmp_path) -> None:
     from test_image_tools import setup_flow
-    from astrbot_plugin_get_px.pixiv.delivery import DeliveryStatus
     from astrbot_plugin_get_px.tools.service import ImageToolService
 
     plugin, context, _ = await setup_flow(tmp_path, items=1)
-    plugin._fetch_source_candidates = AsyncMock(wraps=plugin._fetch_source_candidates)
+    plugin.config["preferred_image_source"] = "Lolicon"
+    plugin._fetch_source_candidates = SearchMixin._fetch_source_candidates.__get__(plugin)
+    plugin.lolicon_client = SimpleNamespace(
+        available=True,
+        random=AsyncMock(return_value=[]),
+        search=AsyncMock(return_value=[]),
+    )
+    plugin.client = SimpleNamespace(
+        query_page=AsyncMock(return_value=PixivPage([{"id": "5"}]))
+    )
     with patch(
         "astrbot_plugin_get_px.pixiv.execution.send_once",
         AsyncMock(return_value=DeliveryStatus.CONFIRMED),
     ):
         summary = await ImageToolService(plugin).image(context, {})
     assert summary["delivery"] == {"confirmed": 1}
-    assert plugin._fetch_source_candidates.await_args.args[1] == "男性向"
+    plugin.lolicon_client.random.assert_awaited_once()
+    plugin.lolicon_client.search.assert_not_awaited()
+    assert plugin.client.query_page.await_args.args[0].mode == "ranking"

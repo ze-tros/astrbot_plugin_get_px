@@ -189,7 +189,7 @@ AstrBot 图片与签到插件，支持 Lolicon / Pixiv 搜图、模型取图、�
 | `forward_threshold` | 仅 aiocqhttp：`0` 始终合并，默认 `1` 表示超过 1 张时合并；模型工具仅自动发送模式使用此值 |
 | `checkin_card_quality_tier` | 签到卡和日历画质：省流量／清晰／极致，默认省流量 |
 | `lolicon_image_proxy_origins` | Lolicon 图片地址无法访问时填写，每行一个 origin |
-| `random_tag` | 无标签取图默认搜索标签（默认「男性向」，Pixiv 侧走月榜 / R18 周榜；留空纯随机） |
+| `random_tag` | 无标签取图时仅 Pixiv 侧使用的默认标签（默认「男性向」走月榜 / R18 周榜；Lolicon 仍纯随机） |
 | `search_recent_days` | Pixiv 带标签搜索最近 N 天并按收藏倒序（默认 1095，0=不限） |
 | `network_proxy_url` | 插件出站代理，默认留空直连；如 `http://127.0.0.1:10808`，也支持 SOCKS5 |
 | `network_proxy_mode` | 默认「全部走代理」；可选「Lolicon API 不走代理」，该模式下图片仍走代理 |
